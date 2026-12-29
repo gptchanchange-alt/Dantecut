@@ -1,0 +1,6 @@
+{
+  "name": "Dante Cut",
+  "description": "Editor video offline profesional untuk Android dengan timeline multi-track, filter LUT, efek, teks, stiker, audio, dan ekspor MP4 tanpa watermark.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
