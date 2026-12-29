@@ -9,6 +9,7 @@ enum class MediaKind(val label: String) {
 enum class TrackKind(val label: String) {
     VIDEO("Video"),
     OVERLAY("Overlay"),
+    SHAPE("Bentuk"),
     TEXT("Teks"),
     SUBTITLE("Keterangan"),
     STICKER("Stiker"),
@@ -32,8 +33,82 @@ enum class DockCategoryId(val label: String) {
     FILTER("Filter"),
     ADJUST("Sesuaikan"),
     STICKER("Stiker"),
+    BACKGROUND("Latar"),
+    KEYFRAME("Keyframe"),
+    COVER("Sampul"),
     RATIO("Rasio"),
 }
+
+enum class ExportCodec(val label: String, val mimeType: String) {
+    H264("H.264", "video/avc"),
+    HEVC("HEVC (H.265)", "video/hevc"),
+}
+
+enum class ExportQuality(val label: String, val bitrateScale: Float) {
+    LOW("Rendah", 0.6f),
+    MEDIUM("Sedang", 1.0f),
+    HIGH("Tinggi", 1.6f),
+}
+
+enum class ProjectSort(val label: String) {
+    UPDATED("Terbaru"),
+    NAME("Nama"),
+    DURATION("Durasi"),
+}
+
+data class ExportOptions(
+    val width: Int = 1080,
+    val height: Int = 1920,
+    val fps: Int = 30,
+    val codec: ExportCodec = ExportCodec.H264,
+    val quality: ExportQuality = ExportQuality.MEDIUM,
+    val presetName: String = "TikTok",
+) {
+    fun effectiveBitrateBps(): Int {
+        val pixels = width.toLong() * height.toLong()
+        val base = when {
+            pixels >= 3840L * 2160L -> 30_000_000
+            pixels >= 2560L * 1440L -> 18_000_000
+            pixels >= 1920L * 1080L -> 10_000_000
+            else -> 5_000_000
+        }
+        val fpsScale = when {
+            fps >= 60 -> 1.45f
+            fps <= 24 -> 0.85f
+            else -> 1.0f
+        }
+        val codecScale = if (codec == ExportCodec.HEVC) 0.72f else 1.0f
+        return (base * quality.bitrateScale * fpsScale * codecScale).toInt().coerceIn(2_000_000, 60_000_000)
+    }
+
+    fun estimateBytes(durationMs: Long): Long {
+        val sec = (durationMs.coerceAtLeast(1000L) / 1000.0)
+        return ((effectiveBitrateBps() + 128_000.0) / 8.0 * sec).toLong()
+    }
+}
+
+data class KeyframeSpec(
+    val id: String,
+    val timeMs: Long, // Relative to clip startMs
+    val posX: Float = 0.5f,
+    val posY: Float = 0.5f,
+    val scale: Float = 1f,
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+    val volume: Float = 1f,
+)
+
+data class EvaluatedClipState(
+    val posX: Float,
+    val posY: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val rotationDeg: Float,
+    val opacity: Float,
+    val volume: Float,
+    val offsetXFraction: Float = 0f,
+    val offsetYFraction: Float = 0f,
+)
 
 data class ColorGrade(
     val brightness: Float = 0f,     // -1f..1f
@@ -117,26 +192,53 @@ data class TimelineClip(
     val fadeOutMs: Long = 0L,
     val voiceFx: String = "normal",
     val noiseReduction: Boolean = false,
+    val loudnessNormalized: Boolean = false,
+    val voiceEnhance: Boolean = false,
     val reversed: Boolean = false,
     val frozen: Boolean = false,
     val stabilized: Boolean = false,
     val opacity: Float = 1f,
     val posX: Float = 0.5f,      // 0..1 normalized
     val posY: Float = 0.5f,      // 0..1 normalized
-    val scale: Float = 1f,       // 0.3..3f
+    val scale: Float = 1f,       // 0.25..3f
     val rotationDeg: Float = 0f, // -180..180
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val cropMode: String = "free",
+    val cropLeft: Float = 0f,
+    val cropTop: Float = 0f,
+    val cropRight: Float = 0f,
+    val cropBottom: Float = 0f,
     val blendMode: String = "normal",
     val maskMode: String = "none",
+    val maskSoftness: Float = 0f,
+    val maskInvert: Boolean = false,
+    // Clip & Overlay Animations (In / Out / Loop)
+    val animationOut: String = "none",
+    val animationLoop: String = "none",
+    val animationDurationMs: Long = 450L,
+    // Keyframes
+    val keyframes: List<KeyframeSpec> = emptyList(),
     // Text & Subtitle
     val textContent: String = "",
     val textColorHex: Long = 0xFFFFFFFF,
     val textBgHex: Long = 0x00000000,
+    val textOutlineColorHex: Long = 0x00000000,
+    val textOutlineWidth: Float = 0f,
+    val textShadowEnabled: Boolean = false,
+    val textGlowEnabled: Boolean = false,
+    val textAlign: String = "center", // left, center, right
     val fontId: String = "plus-jakarta-sans",
     val fontSizeSp: Float = 26f,
     val textAnimationIn: String = "pudar-halus",
     // Sticker
     val stickerId: String? = null,
     val stickerGlyph: String? = null,
+    // Shape overlay
+    val shapeKind: String? = null,
+    val shapeColorHex: Long = 0xFF06B6D4,
+    val shapeStrokeHex: Long = 0xFFFFFFFF,
+    val shapeStrokeWidth: Float = 0f,
     // Look & FX
     val colorGrade: ColorGrade = ColorGrade.Neutral,
     val effects: List<StackedEffect> = emptyList(),
@@ -165,6 +267,13 @@ data class TimelineDocument(
     val width: Int = 1080,
     val height: Int = 1920,
     val fps: Int = 30,
+    val canvasBgMode: String = "black", // black, solid, gradient, blur
+    val canvasBgColorHex: Long = 0xFF000000,
+    val canvasBgColor2Hex: Long = 0xFF0E2A36,
+    val coverImageUri: String? = null,
+    val coverTimeMs: Long = 0L,
+    val magneticTimeline: Boolean = true,
+    val rippleDelete: Boolean = true,
 ) {
     val durationMs: Long
         get() = clips.maxOfOrNull { it.endMs } ?: 0L
@@ -173,6 +282,7 @@ data class TimelineDocument(
         fun defaultTracks(): List<TimelineTrack> = listOf(
             TimelineTrack("track_video", TrackKind.VIDEO, "Video"),
             TimelineTrack("track_overlay", TrackKind.OVERLAY, "Overlay"),
+            TimelineTrack("track_shape", TrackKind.SHAPE, "Bentuk"),
             TimelineTrack("track_text", TrackKind.TEXT, "Teks"),
             TimelineTrack("track_subtitle", TrackKind.SUBTITLE, "Keterangan"),
             TimelineTrack("track_sticker", TrackKind.STICKER, "Stiker"),
@@ -208,6 +318,19 @@ data class ProjectSummary(
     val timelineJson: String = "{}",
 )
 
+data class CustomTemplateSummary(
+    val id: String,
+    val name: String,
+    val aspectId: String,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long,
+    val clipCount: Int,
+    val thumbnailUri: String?,
+    val timelineJson: String,
+    val createdAtMs: Long,
+)
+
 data class AppSettings(
     val autosaveIntervalMs: Long = 15_000L,
     val cacheLimitBytes: Long = 256L * 1000L * 1000L,
@@ -225,6 +348,8 @@ sealed interface ExportUiState {
 
 data class VoiceoverState(
     val recording: Boolean = false,
+    val countInSeconds: Int = 0,
     val elapsedMs: Long = 0L,
+    val level: Float = 0f,
     val lastError: String? = null,
 )

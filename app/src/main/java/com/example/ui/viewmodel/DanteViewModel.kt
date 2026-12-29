@@ -8,14 +8,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.DanteRepository
 import com.example.data.SettingsStore
+import com.example.engine.ConcatEngineHelpers
 import com.example.engine.MediaExporter
 import com.example.engine.TimelineEngine
 import com.example.model.AppSettings
 import com.example.model.ColorGrade
+import com.example.model.CustomTemplateSummary
 import com.example.model.DanteCatalogs
 import com.example.model.DockCategoryId
 import com.example.model.DrawingPoint
 import com.example.model.DrawingStroke
+import com.example.model.ExportOptions
 import com.example.model.ExportUiState
 import com.example.model.HomeTab
 import com.example.model.MediaAsset
@@ -35,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -50,10 +54,16 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     val mediaAssets: StateFlow<List<MediaAsset>> = repository.mediaFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val customTemplates: StateFlow<List<CustomTemplateSummary>> = repository.customTemplatesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
     val exportState: StateFlow<ExportUiState> = exporter.state
+
+    private val _clipboardClip = MutableStateFlow<TimelineClip?>(null)
+    val clipboardClip: StateFlow<TimelineClip?> = _clipboardClip.asStateFlow()
 
     private val _homeTab = MutableStateFlow(HomeTab.EDIT)
     val homeTab: StateFlow<HomeTab> = _homeTab.asStateFlow()
@@ -109,6 +119,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
 
     private var autosaveJob: Job? = null
     private var voiceTimerJob: Job? = null
+    private var countInJob: Job? = null
     private var mediaRecorder: MediaRecorder? = null
     private var recordingFile: File? = null
 
@@ -187,6 +198,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openProject(project: ProjectSummary, initialDock: DockCategoryId? = null) {
+        autosaveJob?.cancel()
         _activeProject.value = project
         val doc = TimelineEngine.deserialize(project.timelineJson)
         _timeline.value = doc
@@ -201,6 +213,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeEditor() {
+        autosaveJob?.cancel()
         stopVoiceoverRecording(saveToTimeline = false)
         _playing.value = false
         _drawMode.value = false
@@ -282,7 +295,8 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createProjectWithSamples(pendingToolId: String? = null) {
         viewModelScope.launch {
-            val all = mediaAssets.value
+            repository.ensureBundledSamplesSeeded()
+            val all = mediaAssets.value.ifEmpty { repository.mediaFlow.first() }
             val sampleVideo = all.firstOrNull { it.kind == MediaKind.VIDEO && it.name.contains("Pantai") }
                 ?: all.firstOrNull { it.kind == MediaKind.VIDEO }
             val samplePhoto = all.firstOrNull { it.kind == MediaKind.IMAGE && it.name.contains("Kota") }
@@ -293,7 +307,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 "subtitle" -> DockCategoryId.CAPTIONS
                 "lut" -> DockCategoryId.FILTER
                 "splitAudio" -> DockCategoryId.AUDIO
-                "cover" -> DockCategoryId.TEXT
+                "cover" -> DockCategoryId.COVER
                 "autocut", "stabilize", "silence", "cutout", "proxy" -> DockCategoryId.EDIT
                 else -> null
             }
@@ -314,7 +328,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 initialDock = dock,
                 pendingToolAction = pendingToolId,
             )
-            showToast("Proyek siap diedit dengan media sampel offline")
+            showToast(if (selected.isNotEmpty()) "Proyek siap diedit dengan media sampel offline" else "Proyek kosong dibuat")
         }
     }
 
@@ -323,7 +337,10 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
             _isImporting.value = true
             try {
                 val imported = pickedUris.mapNotNull { repository.importContentUri(it) }
-                val fallbackSamples = mediaAssets.value.filter { it.kind != MediaKind.AUDIO }
+                val fallbackSamples = if (imported.isNotEmpty()) emptyList() else {
+                    repository.ensureBundledSamplesSeeded()
+                    mediaAssets.value.ifEmpty { repository.mediaFlow.first() }.filter { it.kind != MediaKind.AUDIO }
+                }
                 val pool = if (imported.isNotEmpty()) imported else fallbackSamples
                 val doc = TimelineEngine.instantiateTemplate(template, pool)
                 val created = repository.createProject(name = template.name, timeline = doc)
@@ -441,7 +458,37 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProject(projectId: String) {
         viewModelScope.launch {
             repository.deleteProject(projectId)
+            if (_activeProject.value?.id == projectId) {
+                autosaveJob?.cancel()
+                _playing.value = false
+                _activeProject.value = null
+                _inEditor.value = false
+            }
             showToast("Proyek dihapus")
+        }
+    }
+
+    // Custom templates (Concat feature)
+    fun saveProjectAsTemplate(project: ProjectSummary) {
+        viewModelScope.launch {
+            repository.saveCustomTemplate(project)
+            showToast("Disimpan ke Template Saya")
+        }
+    }
+
+    fun useCustomTemplate(template: CustomTemplateSummary) {
+        viewModelScope.launch {
+            val doc = TimelineEngine.deserialize(template.timelineJson)
+            val created = repository.createProject(name = template.name, timeline = doc, thumbnailUri = template.thumbnailUri)
+            openProject(created)
+            showToast("Template \"${template.name}\" dibuka")
+        }
+    }
+
+    fun deleteCustomTemplate(id: String) {
+        viewModelScope.launch {
+            repository.deleteCustomTemplate(id)
+            showToast("Template kustom dihapus")
         }
     }
 
@@ -681,6 +728,148 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         mutateTimeline { TimelineEngine.addStickerClip(it, stickerId, name, glyph) }
     }
 
+    fun addShape(shapeKind: String, name: String, fillHex: Long = 0xFF06B6D4L) {
+        mutateTimeline { ConcatEngineHelpers.addShapeClip(it, shapeKind, name, fillHex) }
+        showToast("Bentuk \"$name\" ditambahkan")
+    }
+
+    // Concat timeline & clip enhancements
+    fun copySelectedClip() {
+        val id = _timeline.value.selectedClipId ?: run {
+            showToast("Pilih klip untuk disalin")
+            return
+        }
+        val clip = _timeline.value.clips.firstOrNull { it.id == id } ?: return
+        _clipboardClip.value = clip
+        showToast("Klip \"${clip.label}\" disalin")
+    }
+
+    fun pasteClipAtPlayhead() {
+        val clip = _clipboardClip.value ?: run {
+            showToast("Clipboard klip masih kosong")
+            return
+        }
+        val (next, ok) = ConcatEngineHelpers.pasteClipAtPlayhead(_timeline.value, clip)
+        if (ok) {
+            mutateTimeline { next }
+            showToast("Klip ditempel pada posisi playhead")
+        }
+    }
+
+    fun mergeAdjacentClips() {
+        val (next, ok) = ConcatEngineHelpers.mergeAdjacentClips(_timeline.value)
+        if (!ok) {
+            showToast("Pilih klip yang bersebelahan dengan sumber media sama")
+            return
+        }
+        mutateTimeline { next }
+        showToast("2 klip digabungkan")
+    }
+
+    fun toggleTrackMute(trackId: String) {
+        mutateTimeline { ConcatEngineHelpers.toggleTrackMute(it, trackId) }
+    }
+
+    fun toggleTrackHidden(trackId: String) {
+        mutateTimeline { ConcatEngineHelpers.toggleTrackHidden(it, trackId) }
+    }
+
+    fun toggleMagneticTimeline() {
+        mutateTimeline { it.copy(magneticTimeline = !it.magneticTimeline) }
+        val on = _timeline.value.magneticTimeline
+        showToast(if (on) "Timeline Magnetik aktif" else "Timeline Magnetik nonaktif")
+    }
+
+    fun toggleRippleDelete() {
+        mutateTimeline { it.copy(rippleDelete = !it.rippleDelete) }
+        val on = _timeline.value.rippleDelete
+        showToast(if (on) "Ripple Delete aktif" else "Ripple Delete nonaktif")
+    }
+
+    fun addOrUpdateKeyframeAtPlayhead() {
+        val id = _timeline.value.selectedClipId ?: run {
+            showToast("Pilih klip terlebih dahulu")
+            return
+        }
+        val (next, ok) = ConcatEngineHelpers.addOrUpdateKeyframe(_timeline.value, id, _timeline.value.playheadMs)
+        if (ok) {
+            mutateTimeline { next }
+            showToast("Keyframe disimpan di playhead")
+        }
+    }
+
+    fun removeKeyframe(clipId: String, keyframeId: String) {
+        mutateTimeline { ConcatEngineHelpers.removeKeyframe(it, clipId, keyframeId) }
+        showToast("Keyframe dihapus")
+    }
+
+    fun applyCropPreset(cropMode: String) {
+        updateSelectedClip { ConcatEngineHelpers.applyCropRatioPreset(it, cropMode) }
+    }
+
+    fun setCanvasBackground(mode: String, color1: Long = _timeline.value.canvasBgColorHex, color2: Long = _timeline.value.canvasBgColor2Hex) {
+        mutateTimeline {
+            it.copy(canvasBgMode = mode, canvasBgColorHex = color1, canvasBgColor2Hex = color2)
+        }
+    }
+
+    fun captureCoverFromPlayhead() {
+        val doc = _timeline.value
+        val activeVideo = doc.clips
+            .filter { it.kind == TrackKind.VIDEO && !it.mediaUri.isNullOrBlank() }
+            .sortedBy { it.startMs }
+            .let { list -> list.firstOrNull { doc.playheadMs >= it.startMs && doc.playheadMs < it.endMs } ?: list.firstOrNull() }
+            ?: run {
+                showToast("Tidak ada klip video/foto untuk sampul")
+                return
+            }
+        viewModelScope.launch {
+            val isImg = TimelineEngine.isImageUri(activeVideo.mediaUri, mediaAssets.value, activeVideo.mediaId)
+            val coverUri = if (isImg) {
+                activeVideo.mediaUri
+            } else {
+                val frameMs = ((doc.playheadMs - activeVideo.startMs) * activeVideo.speed + activeVideo.trimStartMs).toLong()
+                repository.captureFrameAtMs(activeVideo.mediaUri!!, frameMs)
+            }
+            if (coverUri != null) {
+                mutateTimeline { it.copy(coverImageUri = coverUri, coverTimeMs = doc.playheadMs) }
+                showToast("Sampul diambil dari frame saat ini")
+            } else {
+                showToast("Gagal mengambil frame sampul")
+            }
+        }
+    }
+
+    fun setCoverFromGallery(uri: Uri) {
+        viewModelScope.launch {
+            val imported = repository.importContentUri(uri, MediaKind.IMAGE)
+            if (imported != null) {
+                mutateTimeline { it.copy(coverImageUri = imported.uri) }
+                showToast("Sampul diganti dari galeri")
+            } else {
+                showToast("Gagal memuat gambar sampul")
+            }
+        }
+    }
+
+    fun resetCover() {
+        mutateTimeline { it.copy(coverImageUri = null, coverTimeMs = 0L) }
+        showToast("Sampul direset")
+    }
+
+    fun exportCoverToGallery() {
+        val cover = _timeline.value.coverImageUri ?: _activeProject.value?.thumbnailUri ?: run {
+            showToast("Pilih atau ambil sampul terlebih dahulu")
+            return
+        }
+        val name = _activeProject.value?.name ?: "DanteCut"
+        viewModelScope.launch {
+            val saved = repository.saveCoverToGallery(cover, name)
+            if (saved != null) showToast("Sampul disimpan ke Galeri (Pictures/DanteCut)")
+            else showToast("Gagal menyimpan sampul ke Galeri")
+        }
+    }
+
     fun setAspectRatio(aspectId: String, width: Int, height: Int) {
         mutateTimeline { it.copy(aspectId = aspectId, width = width, height = height) }
         showToast("Rasio aspek diubah ke $aspectId")
@@ -707,15 +896,29 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         mutateTimeline { it.copy(strokes = emptyList()) }
     }
 
-    // Voiceover recording
+    // Voiceover recording with 3-2-1 Count-In and live MediaRecorder amplitude level meter
+    fun startVoiceoverWithCountIn() {
+        if (_voiceover.value.recording || _voiceover.value.countInSeconds > 0) return
+        countInJob?.cancel()
+        countInJob = viewModelScope.launch {
+            for (sec in 3 downTo 1) {
+                _voiceover.value = VoiceoverState(countInSeconds = sec)
+                delay(700L)
+            }
+            _voiceover.value = VoiceoverState()
+            startVoiceoverRecording()
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun startVoiceoverRecording() {
         if (_voiceover.value.recording) return
         val dir = File(getApplication<Application>().filesDir, "dante_media").apply { mkdirs() }
         val file = File(dir, "${TimelineEngine.newId("voice")}.m4a")
         recordingFile = file
+        var recorder: MediaRecorder? = null
         try {
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(getApplication())
             } else {
                 MediaRecorder()
@@ -729,31 +932,39 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
             recorder.prepare()
             recorder.start()
             mediaRecorder = recorder
-            _voiceover.value = VoiceoverState(recording = true, elapsedMs = 0L)
+            _voiceover.value = VoiceoverState(recording = true, elapsedMs = 0L, level = 0f)
             voiceTimerJob?.cancel()
             voiceTimerJob = viewModelScope.launch {
                 val started = System.currentTimeMillis()
                 while (_voiceover.value.recording) {
-                    _voiceover.value = _voiceover.value.copy(elapsedMs = System.currentTimeMillis() - started)
-                    delay(100L)
+                    val amp = runCatching { (mediaRecorder?.maxAmplitude ?: 0) / 32767f }.getOrDefault(0f)
+                    _voiceover.value = _voiceover.value.copy(
+                        elapsedMs = System.currentTimeMillis() - started,
+                        level = amp.coerceIn(0f, 1f),
+                    )
+                    delay(80L)
                 }
             }
         } catch (e: Exception) {
+            runCatching { recorder?.release() }
             mediaRecorder = null
             recordingFile = null
+            runCatching { file.delete() }
             _voiceover.value = VoiceoverState(recording = false, lastError = e.localizedMessage ?: "Gagal memulai perekaman")
         }
     }
 
     fun stopVoiceoverRecording(saveToTimeline: Boolean = true) {
-        if (!_voiceover.value.recording && mediaRecorder == null) return
+        countInJob?.cancel()
+        countInJob = null
+        if (!_voiceover.value.recording && _voiceover.value.countInSeconds == 0 && mediaRecorder == null) return
         voiceTimerJob?.cancel()
         val file = recordingFile
         runCatching { mediaRecorder?.stop() }
         runCatching { mediaRecorder?.release() }
         mediaRecorder = null
         recordingFile = null
-        _voiceover.value = VoiceoverState(recording = false, elapsedMs = 0L)
+        _voiceover.value = VoiceoverState(recording = false, countInSeconds = 0, elapsedMs = 0L, level = 0f)
 
         if (saveToTimeline && file != null && file.exists() && file.length() > 1024L) {
             viewModelScope.launch {
@@ -775,6 +986,18 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 timeline = _timeline.value,
                 mediaAssets = mediaAssets.value,
                 preset = preset,
+            )
+        }
+    }
+
+    fun startExportOptions(options: ExportOptions) {
+        val project = _activeProject.value ?: return
+        viewModelScope.launch {
+            exporter.exportMp4(
+                projectName = project.name,
+                timeline = _timeline.value,
+                mediaAssets = mediaAssets.value,
+                options = options,
             )
         }
     }
@@ -833,7 +1056,9 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         val doc = _timeline.value
         viewModelScope.launch {
             val saved = repository.saveProjectTimeline(proj, doc)
-            _activeProject.value = saved
+            if (_activeProject.value?.id == saved.id) {
+                _activeProject.value = saved
+            }
         }
     }
 

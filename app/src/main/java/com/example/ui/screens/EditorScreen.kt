@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -54,11 +55,17 @@ import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -66,27 +73,37 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -96,6 +113,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -109,6 +127,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
+import com.example.engine.ConcatEngineHelpers
 import com.example.engine.TimelineEngine
 import com.example.model.ColorGrade
 import com.example.model.DanteCatalogs
@@ -269,7 +288,7 @@ fun EditorScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = DanteAccent, contentColor = DanteAccentText),
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                modifier = Modifier.height(38.dp).testTag("editor_export_button"),
+                modifier = Modifier.minimumInteractiveComponentSize().height(38.dp).testTag("editor_export_button"),
             ) {
                 Text("Ekspor", fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
             }
@@ -345,7 +364,7 @@ fun EditorScreen(
                     onClick = { viewModel.togglePlaying() },
                     shape = CircleShape,
                     color = DanteAccent,
-                    modifier = Modifier.size(40.dp).testTag("editor_play_pause_button"),
+                    modifier = Modifier.size(48.dp).testTag("editor_play_pause_button"),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -403,6 +422,10 @@ fun EditorScreen(
                     onSeek = { viewModel.seekTo(it) },
                     onSelectClip = { viewModel.selectClip(it) },
                     onZoomChange = { viewModel.setZoom(it) },
+                    onToggleTrackMute = { viewModel.toggleTrackMute(it) },
+                    onToggleTrackHidden = { viewModel.toggleTrackHidden(it) },
+                    onToggleMagnetic = { viewModel.toggleMagneticTimeline() },
+                    onToggleRipple = { viewModel.toggleRippleDelete() },
                     onAddMedia = {
                         mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     },
@@ -429,7 +452,7 @@ fun EditorScreen(
             timeline = timeline,
             exportState = exportState,
             onDismiss = { viewModel.openExportSheet(false) },
-            onStartExport = { preset -> viewModel.startExport(preset) },
+            onStartExport = { options -> viewModel.startExportOptions(options) },
             onCancelExport = { viewModel.cancelExport() },
         )
     }
@@ -451,8 +474,12 @@ private fun PreviewStage(
     val aspect = (timeline.width.toFloat() / timeline.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.4f)
     val playhead = timeline.playheadMs
 
+    val videoTrackHidden = timeline.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.hidden == true
+    val videoTrackMuted = timeline.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.muted == true
+    val audioTrackMuted = timeline.tracks.firstOrNull { it.kind == TrackKind.AUDIO }?.muted == true
+
     // Half-open [startMs, endMs) boundary matching prevents clip switching lag
-    val activeVideo = timeline.clips
+    val activeVideo = if (videoTrackHidden) null else timeline.clips
         .filter { it.kind == TrackKind.VIDEO }
         .sortedBy { it.startMs }
         .let { list ->
@@ -461,14 +488,15 @@ private fun PreviewStage(
                 ?: list.firstOrNull()
         }
 
-    val activeAudio = timeline.clips
+    val activeAudio = if (audioTrackMuted) null else timeline.clips
         .filter { it.kind == TrackKind.AUDIO && !it.muted }
         .sortedBy { it.startMs }
         .firstOrNull { playhead >= it.startMs && playhead < it.endMs }
 
-    val activeOverlays = timeline.clips.filter { it.kind == TrackKind.OVERLAY && playhead >= it.startMs && playhead < it.endMs }
-    val activeTexts = timeline.clips.filter { (it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE) && playhead >= it.startMs && playhead < it.endMs }
-    val activeStickers = timeline.clips.filter { it.kind == TrackKind.STICKER && playhead >= it.startMs && playhead < it.endMs }
+    val activeOverlays = timeline.clips.filter { it.kind == TrackKind.OVERLAY && !ConcatEngineHelpers.isTrackHidden(timeline, it.trackId) && playhead >= it.startMs && playhead < it.endMs }
+    val activeShapes = timeline.clips.filter { it.kind == TrackKind.SHAPE && !ConcatEngineHelpers.isTrackHidden(timeline, it.trackId) && playhead >= it.startMs && playhead < it.endMs }
+    val activeTexts = timeline.clips.filter { (it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE) && !ConcatEngineHelpers.isTrackHidden(timeline, it.trackId) && playhead >= it.startMs && playhead < it.endMs }
+    val activeStickers = timeline.clips.filter { it.kind == TrackKind.STICKER && !ConcatEngineHelpers.isTrackHidden(timeline, it.trackId) && playhead >= it.startMs && playhead < it.endMs }
 
     val isVideoUri = remember(activeVideo?.mediaUri, activeVideo?.mediaId, mediaAssets) {
         TimelineEngine.isVideoUri(activeVideo?.mediaUri, mediaAssets, activeVideo?.mediaId)
@@ -502,9 +530,13 @@ private fun PreviewStage(
         }
     }
 
-    LaunchedEffect(activeVideo?.id, activeVideo?.speed, activeVideo?.volume, activeVideo?.muted, playing, activeVideo?.frozen) {
+    val activeVideoEval = activeVideo?.let { ConcatEngineHelpers.evaluateClipAt(it, playhead) }
+    val activeAudioEval = activeAudio?.let { ConcatEngineHelpers.evaluateClipAt(it, playhead) }
+
+    LaunchedEffect(activeVideo?.id, activeVideo?.speed, activeVideoEval?.volume, activeVideo?.muted, videoTrackMuted, playing, activeVideo?.frozen) {
         if (isVideoUri && activeVideo != null) {
-            videoPlayer.volume = if (activeVideo.muted) 0f else activeVideo.volume.coerceIn(0f, 1.5f)
+            val vol = if (activeVideo.muted || videoTrackMuted) 0f else (activeVideoEval?.volume ?: activeVideo.volume).coerceIn(0f, 1f)
+            videoPlayer.volume = vol
             videoPlayer.playbackParameters = PlaybackParameters(activeVideo.speed.coerceIn(0.25f, 4f))
             videoPlayer.playWhenReady = playing && !activeVideo.frozen
         } else {
@@ -533,9 +565,9 @@ private fun PreviewStage(
         }
     }
 
-    LaunchedEffect(activeAudio?.id, activeAudio?.volume, activeAudio?.speed, playing) {
+    LaunchedEffect(activeAudio?.id, activeAudioEval?.volume, activeAudio?.speed, playing) {
         if (activeAudio != null) {
-            audioPlayer.volume = activeAudio.volume.coerceIn(0f, 1.5f)
+            audioPlayer.volume = (activeAudioEval?.volume ?: activeAudio.volume).coerceIn(0f, 1f)
             audioPlayer.playbackParameters = PlaybackParameters(activeAudio.speed.coerceIn(0.25f, 4f))
             audioPlayer.playWhenReady = playing
         } else {
@@ -586,23 +618,81 @@ private fun PreviewStage(
         val stageW = with(density) { fitW.toPx() }.coerceAtLeast(1f)
         val stageH = with(density) { fitH.toPx() }.coerceAtLeast(1f)
 
+        val maskShape = remember(activeVideo?.maskMode) {
+            when (activeVideo?.maskMode) {
+                "circle" -> CircleShape
+                "rounded" -> RoundedCornerShape(36.dp)
+                "diamond" -> GenericShape { size, _ ->
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    moveTo(cx, 0f)
+                    lineTo(size.width, cy)
+                    lineTo(cx, size.height)
+                    lineTo(0f, cy)
+                    close()
+                }
+                "heart" -> GenericShape { size, _ ->
+                    val w = size.width
+                    val h = size.height
+                    moveTo(w * 0.5f, h * 0.92f)
+                    cubicTo(w * 0.05f, h * 0.62f, w * 0.02f, h * 0.14f, w * 0.5f, h * 0.34f)
+                    cubicTo(w * 0.98f, h * 0.14f, w * 0.95f, h * 0.62f, w * 0.5f, h * 0.92f)
+                    close()
+                }
+                "linear" -> GenericShape { size, _ ->
+                    addRect(Rect(0f, 0f, size.width, size.height * 0.55f))
+                }
+                "mirror" -> GenericShape { size, _ ->
+                    addRect(Rect(0f, size.height * 0.2f, size.width, size.height * 0.8f))
+                }
+                else -> RectangleShape
+            }
+        }
+        val bgModifier = when (timeline.canvasBgMode) {
+            "solid" -> Modifier.background(Color(timeline.canvasBgColorHex))
+            "gradient" -> Modifier.background(
+                Brush.linearGradient(listOf(Color(timeline.canvasBgColorHex), Color(timeline.canvasBgColor2Hex)))
+            )
+            else -> Modifier.background(Color(0xFF0B0D12))
+        }
+
         Box(
             modifier = Modifier
                 .size(width = fitW, height = fitH)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF0B0D12))
+                .then(bgModifier)
                 .border(1.dp, DanteLine, RoundedCornerShape(14.dp))
                 .clipToBounds(),
         ) {
+            // Optional blurred background copy when canvasBgMode == "blur"
+            val blurBgUri = activeVideo?.thumbnailUri ?: activeVideo?.mediaUri
+            if (timeline.canvasBgMode == "blur" && !blurBgUri.isNullOrBlank()) {
+                AsyncImage(
+                    model = blurBgUri,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().blur(24.dp).alpha(0.65f),
+                )
+            }
+
             // Video / Image base layer (uses TextureView so hardware ColorMatrixColorFilter works live!)
+            val cropPadStart = fitW * (activeVideo?.cropLeft ?: 0f)
+            val cropPadEnd = fitW * (activeVideo?.cropRight ?: 0f)
+            val cropPadTop = fitH * (activeVideo?.cropTop ?: 0f)
+            val cropPadBottom = fitH * (activeVideo?.cropBottom ?: 0f)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .padding(start = cropPadStart, end = cropPadEnd, top = cropPadTop, bottom = cropPadBottom)
+                    .clip(maskShape)
                     .graphicsLayer {
-                        alpha = (activeVideo?.opacity ?: 1f) * transAlpha
-                        scaleX = (activeVideo?.scale ?: 1f) * transScale
-                        scaleY = (activeVideo?.scale ?: 1f) * transScale
-                        rotationZ = activeVideo?.rotationDeg ?: 0f
+                        val ev = activeVideoEval
+                        alpha = (ev?.opacity ?: activeVideo?.opacity ?: 1f) * transAlpha
+                        scaleX = (ev?.scaleX ?: activeVideo?.scale ?: 1f) * transScale
+                        scaleY = (ev?.scaleY ?: activeVideo?.scale ?: 1f) * transScale
+                        rotationZ = ev?.rotationDeg ?: activeVideo?.rotationDeg ?: 0f
+                        translationX = (ev?.offsetXFraction ?: 0f) * stageW
+                        translationY = (ev?.offsetYFraction ?: 0f) * stageH
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -695,117 +785,316 @@ private fun PreviewStage(
                 }
             }
 
-            // Overlay clips
+            // Overlay clips (evaluated with keyframes + animations)
             activeOverlays.forEach { ov ->
-                val ox = ((ov.posX - 0.5f) * stageW).roundToInt()
-                val oy = ((ov.posY - 0.5f) * stageH).roundToInt()
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset { IntOffset(ox, oy) }
-                        .scale(ov.scale)
-                        .alpha(ov.opacity)
-                        .size(110.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(
-                            width = if (timeline.selectedClipId == ov.id) 2.dp else 0.dp,
-                            color = if (timeline.selectedClipId == ov.id) DanteAccent else Color.Transparent,
-                            shape = RoundedCornerShape(10.dp),
-                        )
-                        .clickable { onSelectClip(ov.id) }
-                        .pointerInput(ov.id, stageW, stageH) {
-                            detectDragGestures { change, drag ->
-                                change.consume()
-                                onSelectClip(ov.id)
-                                onMoveClip(ov.id, ov.posX + drag.x / stageW, ov.posY + drag.y / stageH)
+                key(ov.id) {
+                    val currentPosX by rememberUpdatedState(ov.posX)
+                    val currentPosY by rememberUpdatedState(ov.posY)
+                    val ev = ConcatEngineHelpers.evaluateClipAt(ov, playhead)
+                    val ox = (((ev.posX + ev.offsetXFraction) - 0.5f) * stageW).roundToInt()
+                    val oy = (((ev.posY + ev.offsetYFraction) - 0.5f) * stageH).roundToInt()
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset { IntOffset(ox, oy) }
+                            .graphicsLayer {
+                                scaleX = ev.scaleX
+                                scaleY = ev.scaleY
+                                rotationZ = ev.rotationDeg
+                                alpha = ev.opacity
                             }
-                        },
-                ) {
-                    AsyncImage(
-                        model = ov.thumbnailUri ?: ov.mediaUri,
-                        contentDescription = ov.label,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                            .size(110.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(
+                                width = if (timeline.selectedClipId == ov.id) 2.dp else 0.dp,
+                                color = if (timeline.selectedClipId == ov.id) DanteAccent else Color.Transparent,
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .clickable { onSelectClip(ov.id) }
+                            .pointerInput(ov.id, stageW, stageH) {
+                                var dragPosX = currentPosX
+                                var dragPosY = currentPosY
+                                detectDragGestures(
+                                    onDragStart = {
+                                        dragPosX = currentPosX
+                                        dragPosY = currentPosY
+                                        onSelectClip(ov.id)
+                                    },
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        dragPosX = (dragPosX + drag.x / stageW).coerceIn(0f, 1f)
+                                        dragPosY = (dragPosY + drag.y / stageH).coerceIn(0f, 1f)
+                                        onMoveClip(ov.id, dragPosX, dragPosY)
+                                    },
+                                )
+                            },
+                    ) {
+                        AsyncImage(
+                            model = ov.thumbnailUri ?: ov.mediaUri,
+                            contentDescription = ov.label,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
 
-            // Text & Subtitle overlays
+            // Shape overlays (vector shapes matching MediaExporter geometry + stroke)
+            activeShapes.forEach { shp ->
+                key(shp.id) {
+                    val currentPosX by rememberUpdatedState(shp.posX)
+                    val currentPosY by rememberUpdatedState(shp.posY)
+                    val ev = ConcatEngineHelpers.evaluateClipAt(shp, playhead)
+                    val ox = (((ev.posX + ev.offsetXFraction) - 0.5f) * stageW).roundToInt()
+                    val oy = (((ev.posY + ev.offsetYFraction) - 0.5f) * stageH).roundToInt()
+                    val isSelected = timeline.selectedClipId == shp.id
+                    val baseBoxDp = if (shp.shapeKind == "lower-third") 132.dp to 48.dp else 72.dp to 72.dp
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset { IntOffset(ox, oy) }
+                            .graphicsLayer {
+                                scaleX = ev.scaleX
+                                scaleY = ev.scaleY
+                                rotationZ = ev.rotationDeg
+                                alpha = ev.opacity
+                            }
+                            .size(width = baseBoxDp.first, height = baseBoxDp.second)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.dp,
+                                color = if (isSelected) DanteAccent else Color.Transparent,
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .clickable { onSelectClip(shp.id) }
+                            .pointerInput(shp.id, stageW, stageH) {
+                                var dragPosX = currentPosX
+                                var dragPosY = currentPosY
+                                detectDragGestures(
+                                    onDragStart = {
+                                        dragPosX = currentPosX
+                                        dragPosY = currentPosY
+                                        onSelectClip(shp.id)
+                                    },
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        dragPosX = (dragPosX + drag.x / stageW).coerceIn(0f, 1f)
+                                        dragPosY = (dragPosY + drag.y / stageH).coerceIn(0f, 1f)
+                                        onMoveClip(shp.id, dragPosX, dragPosY)
+                                    },
+                                )
+                            }
+                            .padding(6.dp),
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val r = minOf(size.width, size.height) * 0.44f
+                            val path = Path().apply {
+                                when (shp.shapeKind) {
+                                    "circle" -> addOval(Rect(cx - r, cy - r, cx + r, cy + r))
+                                    "pill" -> addRoundRect(
+                                        RoundRect(cx - r * 1.15f, cy - r * 0.48f, cx + r * 1.15f, cy + r * 0.48f, CornerRadius(r, r))
+                                    )
+                                    "lower-third" -> addRoundRect(
+                                        RoundRect(0f, cy - r * 0.72f, size.width, cy + r * 0.72f, CornerRadius(10f, 10f))
+                                    )
+                                    "rounded" -> addRoundRect(
+                                        RoundRect(cx - r, cy - r, cx + r, cy + r, CornerRadius(r * 0.35f, r * 0.35f))
+                                    )
+                                    "triangle" -> {
+                                        moveTo(cx, cy - r)
+                                        lineTo(cx + r, cy + r * 0.85f)
+                                        lineTo(cx - r, cy + r * 0.85f)
+                                        close()
+                                    }
+                                    "diamond" -> {
+                                        moveTo(cx, cy - r)
+                                        lineTo(cx + r, cy)
+                                        lineTo(cx, cy + r)
+                                        lineTo(cx - r, cy)
+                                        close()
+                                    }
+                                    "star" -> {
+                                        for (i in 0 until 10) {
+                                            val rad = Math.toRadians((i * 36.0) - 90.0)
+                                            val rr = if (i % 2 == 0) r else r * 0.45f
+                                            val px = cx + (kotlin.math.cos(rad) * rr).toFloat()
+                                            val py = cy + (kotlin.math.sin(rad) * rr).toFloat()
+                                            if (i == 0) moveTo(px, py) else lineTo(px, py)
+                                        }
+                                        close()
+                                    }
+                                    "heart" -> {
+                                        moveTo(cx, cy + r * 0.85f)
+                                        cubicTo(cx - r * 1.35f, cy + r * 0.05f, cx - r * 1.05f, cy - r * 0.95f, cx, cy - r * 0.3f)
+                                        cubicTo(cx + r * 1.05f, cy - r * 0.95f, cx + r * 1.35f, cy + r * 0.05f, cx, cy + r * 0.85f)
+                                        close()
+                                    }
+                                    "arrow" -> {
+                                        moveTo(cx - r, cy - r * 0.38f)
+                                        lineTo(cx + r * 0.1f, cy - r * 0.38f)
+                                        lineTo(cx + r * 0.1f, cy - r * 0.82f)
+                                        lineTo(cx + r, cy)
+                                        lineTo(cx + r * 0.1f, cy + r * 0.82f)
+                                        lineTo(cx + r * 0.1f, cy + r * 0.38f)
+                                        lineTo(cx - r, cy + r * 0.38f)
+                                        close()
+                                    }
+                                    else -> addRect(Rect(cx - r, cy - r, cx + r, cy + r))
+                                }
+                            }
+                            drawPath(path, color = Color(shp.shapeColorHex))
+                            if (shp.shapeStrokeWidth > 0.5f) {
+                                drawPath(
+                                    path,
+                                    color = Color(shp.shapeStrokeHex),
+                                    style = Stroke(width = shp.shapeStrokeWidth.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Text & Subtitle overlays (with keyframes, In/Out/Loop anim, align, shadow, glow, outline)
             activeTexts.forEach { txt ->
-                val ox = ((txt.posX - 0.5f) * stageW).roundToInt()
-                val oy = ((txt.posY - 0.5f) * stageH).roundToInt()
-                val isSelected = timeline.selectedClipId == txt.id
-                val fontFamily = rememberAssetFont(txt.fontId)
-                val enterP = ((playhead - txt.startMs).coerceAtLeast(0L) / 380f).coerceIn(0f, 1f)
-                val textAlpha = if (txt.textAnimationIn == "pudar-halus") enterP else 1f
-                val textScale = if (txt.textAnimationIn == "zoom-masuk" || txt.textAnimationIn == "pantul") (0.65f + 0.35f * enterP) else 1f
-                val textOffsetY = if (txt.textAnimationIn == "geser-naik") ((1f - enterP) * 28f).roundToInt() else 0
+                key(txt.id) {
+                    val currentPosX by rememberUpdatedState(txt.posX)
+                    val currentPosY by rememberUpdatedState(txt.posY)
+                    val ev = ConcatEngineHelpers.evaluateClipAt(txt, playhead)
+                    val ox = (((ev.posX + ev.offsetXFraction) - 0.5f) * stageW).roundToInt()
+                    val oy = (((ev.posY + ev.offsetYFraction) - 0.5f) * stageH).roundToInt()
+                    val isSelected = timeline.selectedClipId == txt.id
+                    val fontFamily = rememberAssetFont(txt.fontId)
+                    val align = when (txt.textAlign) {
+                        "left" -> TextAlign.Start
+                        "right" -> TextAlign.End
+                        else -> TextAlign.Center
+                    }
+                    val textShadow = when {
+                        txt.textGlowEnabled -> Shadow(color = Color(txt.textColorHex), offset = Offset.Zero, blurRadius = 18f)
+                        txt.textShadowEnabled -> Shadow(color = Color.Black, offset = Offset(3f, 3f), blurRadius = 6f)
+                        else -> null
+                    }
+                    val labelText = txt.textContent.ifBlank { txt.label }
+                    val renderFontSize = (txt.fontSizeSp * 0.72f).sp
 
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset { IntOffset(ox, oy + textOffsetY) }
-                        .scale(txt.scale * textScale)
-                        .rotate(txt.rotationDeg)
-                        .alpha(txt.opacity * textAlpha)
-                        .background(Color(txt.textBgHex), RoundedCornerShape(8.dp))
-                        .border(
-                            width = if (isSelected) 1.5.dp else 0.dp,
-                            color = if (isSelected) DanteAccent else Color.Transparent,
-                            shape = RoundedCornerShape(8.dp),
-                        )
-                        .clickable { onSelectClip(txt.id) }
-                        .pointerInput(txt.id, stageW, stageH) {
-                            detectDragGestures { change, drag ->
-                                change.consume()
-                                onSelectClip(txt.id)
-                                onMoveClip(txt.id, txt.posX + drag.x / stageW, txt.posY + drag.y / stageH)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset { IntOffset(ox, oy) }
+                            .graphicsLayer {
+                                scaleX = ev.scaleX
+                                scaleY = ev.scaleY
+                                rotationZ = ev.rotationDeg
+                                alpha = ev.opacity
                             }
+                            .background(Color(txt.textBgHex), RoundedCornerShape(8.dp))
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.dp,
+                                color = if (isSelected) DanteAccent else Color.Transparent,
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .clickable { onSelectClip(txt.id) }
+                            .pointerInput(txt.id, stageW, stageH) {
+                                var dragPosX = currentPosX
+                                var dragPosY = currentPosY
+                                detectDragGestures(
+                                    onDragStart = {
+                                        dragPosX = currentPosX
+                                        dragPosY = currentPosY
+                                        onSelectClip(txt.id)
+                                    },
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        dragPosX = (dragPosX + drag.x / stageW).coerceIn(0f, 1f)
+                                        dragPosY = (dragPosY + drag.y / stageH).coerceIn(0f, 1f)
+                                        onMoveClip(txt.id, dragPosX, dragPosY)
+                                    },
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (txt.textOutlineWidth > 0.3f && txt.textOutlineColorHex != 0L) {
+                            Text(
+                                text = labelText,
+                                color = Color(txt.textOutlineColorHex),
+                                fontFamily = fontFamily,
+                                fontSize = renderFontSize,
+                                fontWeight = FontWeight.ExtraBold,
+                                textAlign = align,
+                                style = TextStyle(
+                                    drawStyle = Stroke(
+                                        width = (txt.textOutlineWidth * 2f).coerceAtLeast(1f),
+                                        join = StrokeJoin.Round,
+                                    )
+                                ),
+                            )
                         }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = txt.textContent.ifBlank { txt.label },
-                        color = Color(txt.textColorHex),
-                        fontFamily = fontFamily,
-                        fontSize = (txt.fontSizeSp * 0.72f).sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        textAlign = TextAlign.Center,
-                    )
+                        Text(
+                            text = labelText,
+                            color = Color(txt.textColorHex),
+                            fontFamily = fontFamily,
+                            fontSize = renderFontSize,
+                            fontWeight = FontWeight.ExtraBold,
+                            textAlign = align,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                    }
                 }
             }
 
-            // Sticker overlays
+            // Sticker overlays (evaluated with keyframes + animations)
             activeStickers.forEach { stk ->
-                val ox = ((stk.posX - 0.5f) * stageW).roundToInt()
-                val oy = ((stk.posY - 0.5f) * stageH).roundToInt()
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset { IntOffset(ox, oy) }
-                        .scale(stk.scale)
-                        .rotate(stk.rotationDeg)
-                        .border(
-                            width = if (timeline.selectedClipId == stk.id) 1.5.dp else 0.dp,
-                            color = if (timeline.selectedClipId == stk.id) DanteAccent else Color.Transparent,
-                            shape = RoundedCornerShape(10.dp),
-                        )
-                        .clickable { onSelectClip(stk.id) }
-                        .pointerInput(stk.id, stageW, stageH) {
-                            detectDragGestures { change, drag ->
-                                change.consume()
-                                onSelectClip(stk.id)
-                                onMoveClip(stk.id, stk.posX + drag.x / stageW, stk.posY + drag.y / stageH)
+                key(stk.id) {
+                    val currentPosX by rememberUpdatedState(stk.posX)
+                    val currentPosY by rememberUpdatedState(stk.posY)
+                    val ev = ConcatEngineHelpers.evaluateClipAt(stk, playhead)
+                    val ox = (((ev.posX + ev.offsetXFraction) - 0.5f) * stageW).roundToInt()
+                    val oy = (((ev.posY + ev.offsetYFraction) - 0.5f) * stageH).roundToInt()
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset { IntOffset(ox, oy) }
+                            .graphicsLayer {
+                                scaleX = ev.scaleX
+                                scaleY = ev.scaleY
+                                rotationZ = ev.rotationDeg
+                                alpha = ev.opacity
                             }
-                        }
-                        .padding(6.dp),
-                ) {
-                    Text(
-                        text = stk.stickerGlyph ?: "★",
-                        fontSize = 36.sp,
-                        color = DanteAccent,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
+                            .border(
+                                width = if (timeline.selectedClipId == stk.id) 1.5.dp else 0.dp,
+                                color = if (timeline.selectedClipId == stk.id) DanteAccent else Color.Transparent,
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .clickable { onSelectClip(stk.id) }
+                            .pointerInput(stk.id, stageW, stageH) {
+                                var dragPosX = currentPosX
+                                var dragPosY = currentPosY
+                                detectDragGestures(
+                                    onDragStart = {
+                                        dragPosX = currentPosX
+                                        dragPosY = currentPosY
+                                        onSelectClip(stk.id)
+                                    },
+                                    onDrag = { change, drag ->
+                                        change.consume()
+                                        dragPosX = (dragPosX + drag.x / stageW).coerceIn(0f, 1f)
+                                        dragPosY = (dragPosY + drag.y / stageH).coerceIn(0f, 1f)
+                                        onMoveClip(stk.id, dragPosX, dragPosY)
+                                    },
+                                )
+                            }
+                            .padding(6.dp),
+                    ) {
+                        Text(
+                            text = stk.stickerGlyph ?: "★",
+                            fontSize = 36.sp,
+                            color = DanteAccent,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
                 }
             }
 
@@ -888,6 +1177,10 @@ private fun TimelineBoard(
     onSeek: (Long) -> Unit,
     onSelectClip: (String?) -> Unit,
     onZoomChange: (Float) -> Unit,
+    onToggleTrackMute: (String) -> Unit,
+    onToggleTrackHidden: (String) -> Unit,
+    onToggleMagnetic: () -> Unit,
+    onToggleRipple: () -> Unit,
     onAddMedia: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -912,29 +1205,54 @@ private fun TimelineBoard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
+                .height(48.dp)
                 .background(DantePanelAlt)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Surface(
-                onClick = onAddMedia,
-                shape = RoundedCornerShape(8.dp),
-                color = DanteAccentBg,
-                border = BorderStroke(1.dp, DanteAccent.copy(alpha = 0.5f)),
-                modifier = Modifier.testTag("timeline_add_media_button"),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    onClick = onAddMedia,
+                    shape = RoundedCornerShape(8.dp),
+                    color = DanteAccentBg,
+                    border = BorderStroke(1.dp, DanteAccent.copy(alpha = 0.5f)),
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("timeline_add_media_button"),
                 ) {
-                    Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = "Tambah Media", tint = DanteAccent, modifier = Modifier.size(15.dp))
-                    Text("+ Media", color = DanteAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = "Tambah Media", tint = DanteAccent, modifier = Modifier.size(15.dp))
+                        Text("+ Media", color = DanteAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+                IconButton(onClick = onToggleMagnetic, modifier = Modifier.testTag("toggle_magnetic_button")) {
+                    Icon(
+                        if (timeline.magneticTimeline) Icons.Rounded.Link else Icons.Rounded.LinkOff,
+                        contentDescription = if (timeline.magneticTimeline) "Timeline Magnetik aktif" else "Timeline Magnetik nonaktif",
+                        tint = if (timeline.magneticTimeline) DanteAccent else DanteMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    onClick = onToggleRipple,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (timeline.rippleDelete) DanteAccentBg else Color.Transparent,
+                    border = BorderStroke(1.dp, if (timeline.rippleDelete) DanteAccent.copy(alpha = 0.5f) else DanteLine),
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("toggle_ripple_button"),
+                ) {
+                    Text(
+                        "Ripple",
+                        color = if (timeline.rippleDelete) DanteAccent else DanteMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 IconButton(onClick = { onZoomChange(dpPerSec - 18f) }) {
                     Icon(Icons.Outlined.ZoomOut, contentDescription = "Perkecil timeline", tint = DanteMuted, modifier = Modifier.size(18.dp))
                 }
@@ -945,172 +1263,233 @@ private fun TimelineBoard(
             }
         }
 
-        Box(
+        val visibleTracks = timeline.tracks.filter { track ->
+            track.kind == TrackKind.VIDEO || track.kind == TrackKind.AUDIO ||
+                timeline.clips.any { it.trackId == track.id }
+        }
+
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .horizontalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(vertical = 8.dp),
         ) {
+            // Fixed left track controls column (Mute / Hide always reachable without scrolling)
             Column(
-                modifier = Modifier.width(boardWidthDp),
+                modifier = Modifier
+                    .width(52.dp)
+                    .padding(start = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                // Time ruler supports BOTH tap and drag scrubbing
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(26.dp)
-                        .pointerInput(dpPerSec) {
-                            detectTapGestures { offset ->
-                                val sec = with(density) { offset.x.toDp().value } / dpPerSec
-                                onSeek((sec * 1000f).toLong())
-                            }
-                        }
-                        .pointerInput(dpPerSec) {
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    val sec = with(density) { offset.x.toDp().value } / dpPerSec
-                                    onSeek((sec * 1000f).toLong())
-                                },
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    val sec = with(density) { change.position.x.toDp().value } / dpPerSec
-                                    onSeek((sec * 1000f).toLong())
-                                },
-                            )
-                        },
-                ) {
-                    val secCount = totalSec.toInt()
-                    for (s in 0..secCount) {
-                        val xDp = (s * dpPerSec).dp
-                        Text(
-                            text = TimelineEngine.formatDuration(s * 1000L),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 9.sp,
-                            color = DanteMuted,
-                            modifier = Modifier.offset(x = xDp),
-                        )
-                    }
-                }
-
-                val visibleTracks = timeline.tracks.filter { track ->
-                    track.kind == TrackKind.VIDEO || track.kind == TrackKind.AUDIO ||
-                        timeline.clips.any { it.trackId == track.id }
-                }
+                Spacer(Modifier.height(26.dp))
                 visibleTracks.forEach { track ->
-                    val trackClips = timeline.clips.filter { it.trackId == track.id }.sortedBy { it.startMs }
                     val trackHeight = when (track.kind) {
                         TrackKind.VIDEO -> 54.dp
                         TrackKind.AUDIO -> 42.dp
                         else -> 34.dp
                     }
-                    val trackColor = when (track.kind) {
-                        TrackKind.VIDEO -> ClipVideo
-                        TrackKind.OVERLAY -> ClipOverlay
-                        TrackKind.TEXT -> ClipText
-                        TrackKind.SUBTITLE -> ClipSubtitle
-                        TrackKind.STICKER -> ClipSticker
-                        TrackKind.AUDIO -> ClipAudio
-                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(trackHeight)
-                            .background(DantePanel, RoundedCornerShape(8.dp)),
+                            .background(DantePanelAlt, RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        if (trackClips.isEmpty()) {
-                            Text(
-                                track.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = DanteMuted.copy(alpha = 0.45f),
-                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
-                            )
-                        }
-                        trackClips.forEach { clip ->
-                            val startDp = ((clip.startMs / 1000f) * dpPerSec).dp
-                            val widthDp = ((clip.durationMs / 1000f) * dpPerSec).dp.coerceAtLeast(48.dp)
-                            val isSelected = timeline.selectedClipId == clip.id
-                            val waveform = remember(clip.id) { TimelineEngine.sampleWaveformBars(clip.id, 30) }
-
-                            Box(
-                                modifier = Modifier
-                                    .offset(x = startDp)
-                                    .width(widthDp)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(trackColor.copy(alpha = if (isSelected) 0.96f else 0.78f))
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) DanteAccent else Color.White.copy(alpha = 0.18f),
-                                        shape = RoundedCornerShape(8.dp),
-                                    )
-                                    .clickable {
-                                        onSelectClip(clip.id)
-                                        onSeek(clip.startMs)
-                                    },
+                        if (track.kind == TrackKind.AUDIO) {
+                            IconButton(
+                                onClick = { onToggleTrackMute(track.id) },
+                                modifier = Modifier.testTag("track_mute_${track.id}"),
                             ) {
-                                if (track.kind == TrackKind.VIDEO && !clip.thumbnailUri.isNullOrBlank()) {
-                                    AsyncImage(
-                                        model = clip.thumbnailUri,
-                                        contentDescription = clip.label,
-                                        contentScale = ContentScale.Crop,
-                                        alpha = 0.45f,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                }
-                                if (track.kind == TrackKind.AUDIO) {
-                                    Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 6.dp)) {
-                                        val step = size.width / waveform.size.coerceAtLeast(1)
-                                        waveform.forEachIndexed { i, amp ->
-                                            val bh = size.height * amp
-                                            drawLine(
-                                                color = Color.White.copy(alpha = 0.52f),
-                                                start = Offset(i * step + step / 2f, (size.height - bh) / 2f),
-                                                end = Offset(i * step + step / 2f, (size.height + bh) / 2f),
-                                                strokeWidth = 2.dp.toPx(),
-                                                cap = StrokeCap.Round,
-                                            )
-                                        }
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    if (clip.muted) {
-                                        Icon(Icons.Rounded.VolumeOff, contentDescription = "Bisu", tint = Color.White, modifier = Modifier.size(12.dp))
-                                    }
-                                    Text(
-                                        text = "${clip.label} • ${TimelineEngine.formatDuration(clip.durationMs)}",
-                                        color = Color.White,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Icon(
+                                    if (track.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                    contentDescription = if (track.muted) "Aktifkan suara ${track.name}" else "Bisukan ${track.name}",
+                                    tint = if (track.muted) Color(0xFFFF8A80) else DanteMuted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = { onToggleTrackHidden(track.id) },
+                                modifier = Modifier.testTag("track_hide_${track.id}"),
+                            ) {
+                                Icon(
+                                    if (track.hidden) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    contentDescription = if (track.hidden) "Tampilkan ${track.name}" else "Sembunyikan ${track.name}",
+                                    tint = if (track.hidden) Color(0xFFFFD180) else DanteMuted,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Playhead vertical needle
+            // Horizontally scrollable ruler + tracks + playhead needle
             Box(
                 modifier = Modifier
-                    .offset(x = playheadXDp)
-                    .fillMaxHeight()
-                    .width(2.dp)
-                    .background(DanteAccent),
-            )
-            Box(
-                modifier = Modifier
-                    .offset(x = playheadXDp - 5.dp)
-                    .size(12.dp)
-                    .background(DanteAccent, CircleShape),
-            )
+                    .weight(1f)
+                    .horizontalScroll(scrollState)
+                    .padding(horizontal = 8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.width(boardWidthDp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // Time ruler supports BOTH tap and drag scrubbing
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(26.dp)
+                            .pointerInput(dpPerSec) {
+                                detectTapGestures { offset ->
+                                    val sec = with(density) { offset.x.toDp().value } / dpPerSec
+                                    onSeek((sec * 1000f).toLong())
+                                }
+                            }
+                            .pointerInput(dpPerSec) {
+                                detectDragGestures(
+                                    onDragStart = { offset ->
+                                        val sec = with(density) { offset.x.toDp().value } / dpPerSec
+                                        onSeek((sec * 1000f).toLong())
+                                    },
+                                    onDrag = { change, _ ->
+                                        change.consume()
+                                        val sec = with(density) { change.position.x.toDp().value } / dpPerSec
+                                        onSeek((sec * 1000f).toLong())
+                                    },
+                                )
+                            },
+                    ) {
+                        val secCount = totalSec.toInt()
+                        for (s in 0..secCount) {
+                            val xDp = (s * dpPerSec).dp
+                            Text(
+                                text = TimelineEngine.formatDuration(s * 1000L),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.sp,
+                                color = DanteMuted,
+                                modifier = Modifier.offset(x = xDp),
+                            )
+                        }
+                    }
+
+                    visibleTracks.forEach { track ->
+                        val trackClips = timeline.clips.filter { it.trackId == track.id }.sortedBy { it.startMs }
+                        val trackHeight = when (track.kind) {
+                            TrackKind.VIDEO -> 54.dp
+                            TrackKind.AUDIO -> 42.dp
+                            else -> 34.dp
+                        }
+                        val trackColor = when (track.kind) {
+                            TrackKind.VIDEO -> ClipVideo
+                            TrackKind.OVERLAY -> ClipOverlay
+                            TrackKind.SHAPE -> Color(0xFF0EA5E9)
+                            TrackKind.TEXT -> ClipText
+                            TrackKind.SUBTITLE -> ClipSubtitle
+                            TrackKind.STICKER -> ClipSticker
+                            TrackKind.AUDIO -> ClipAudio
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(trackHeight)
+                                .alpha(if (track.hidden) 0.4f else 1f)
+                                .background(DantePanel, RoundedCornerShape(8.dp)),
+                        ) {
+                            if (trackClips.isEmpty()) {
+                                Text(
+                                    track.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DanteMuted.copy(alpha = 0.45f),
+                                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
+                                )
+                            }
+                            trackClips.forEach { clip ->
+                                val startDp = ((clip.startMs / 1000f) * dpPerSec).dp
+                                val widthDp = ((clip.durationMs / 1000f) * dpPerSec).dp.coerceAtLeast(48.dp)
+                                val isSelected = timeline.selectedClipId == clip.id
+                                val waveform = remember(clip.id) { TimelineEngine.sampleWaveformBars(clip.id, 30) }
+
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = startDp)
+                                        .width(widthDp)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(trackColor.copy(alpha = if (isSelected) 0.96f else 0.78f))
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) DanteAccent else Color.White.copy(alpha = 0.18f),
+                                            shape = RoundedCornerShape(8.dp),
+                                        )
+                                        .clickable {
+                                            onSelectClip(clip.id)
+                                            onSeek(clip.startMs)
+                                        },
+                                ) {
+                                    if (track.kind == TrackKind.VIDEO && !clip.thumbnailUri.isNullOrBlank()) {
+                                        AsyncImage(
+                                            model = clip.thumbnailUri,
+                                            contentDescription = clip.label,
+                                            contentScale = ContentScale.Crop,
+                                            alpha = 0.45f,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                    if (track.kind == TrackKind.AUDIO) {
+                                        Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 6.dp)) {
+                                            val step = size.width / waveform.size.coerceAtLeast(1)
+                                            waveform.forEachIndexed { i, amp ->
+                                                val bh = size.height * amp
+                                                drawLine(
+                                                    color = Color.White.copy(alpha = 0.52f),
+                                                    start = Offset(i * step + step / 2f, (size.height - bh) / 2f),
+                                                    end = Offset(i * step + step / 2f, (size.height + bh) / 2f),
+                                                    strokeWidth = 2.dp.toPx(),
+                                                    cap = StrokeCap.Round,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (clip.muted || track.muted) {
+                                            Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = "Bisu", tint = Color.White, modifier = Modifier.size(12.dp))
+                                        }
+                                        Text(
+                                            text = "${clip.label} • ${TimelineEngine.formatDuration(clip.durationMs)}",
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Playhead vertical needle
+                Box(
+                    modifier = Modifier
+                        .offset(x = playheadXDp)
+                        .fillMaxHeight()
+                        .width(2.dp)
+                        .background(DanteAccent),
+                )
+                Box(
+                    modifier = Modifier
+                        .offset(x = playheadXDp - 5.dp)
+                        .size(12.dp)
+                        .background(DanteAccent, CircleShape),
+                )
+            }
         }
     }
 }

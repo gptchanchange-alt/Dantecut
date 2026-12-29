@@ -137,7 +137,7 @@ fun LabeledSlider(
                 activeTrackColor = DanteAccent,
                 inactiveTrackColor = DanteLine,
             ),
-            modifier = Modifier.height(36.dp),
+            modifier = Modifier.heightIn(min = 48.dp),
         )
     }
 }
@@ -214,7 +214,7 @@ fun ColorScopeHistogram(
                 for (i in 0..steps) {
                     val t = i / steps.toFloat()
                     val dist = t - (0.5f + centerShift).coerceIn(0.15f, 0.85f)
-                    val bell = exp(-(dist * dist) / (2f * spread * spread)).toFloat()
+                    val bell = exp(-(dist * dist) / (2f * spread * spread))
                     val x = w * t
                     val y = h - (h * 0.82f * bell).coerceIn(4f, h - 4f)
                     if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)

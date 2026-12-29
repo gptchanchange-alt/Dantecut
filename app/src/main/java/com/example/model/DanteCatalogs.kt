@@ -5,11 +5,14 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ColorLens
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Diamond
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.PhotoSizeSelectActual
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Subtitles
@@ -162,6 +165,9 @@ object DanteCatalogs {
         DockCategoryItem(DockCategoryId.FILTER, "Filter", Icons.Outlined.ColorLens),
         DockCategoryItem(DockCategoryId.ADJUST, "Sesuaikan", Icons.Outlined.Tune),
         DockCategoryItem(DockCategoryId.STICKER, "Stiker", Icons.Outlined.StarOutline),
+        DockCategoryItem(DockCategoryId.BACKGROUND, "Latar", Icons.Outlined.Palette),
+        DockCategoryItem(DockCategoryId.KEYFRAME, "Keyframe", Icons.Outlined.Diamond),
+        DockCategoryItem(DockCategoryId.COVER, "Sampul", Icons.Outlined.PhotoSizeSelectActual),
         DockCategoryItem(DockCategoryId.RATIO, "Rasio", Icons.Outlined.PhoneAndroid),
     )
 

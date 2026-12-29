@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "projects")
@@ -39,6 +41,20 @@ data class MediaAssetEntity(
     val sizeBytes: Long,
     val isSample: Boolean,
     val addedAtMs: Long,
+)
+
+@Entity(tableName = "custom_templates")
+data class CustomTemplateEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val aspectId: String,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long,
+    val clipCount: Int,
+    val thumbnailUri: String?,
+    val timelineJson: String,
+    val createdAtMs: Long,
 )
 
 @Dao
@@ -74,16 +90,51 @@ interface MediaAssetDao {
     suspend fun deleteById(id: String)
 }
 
+@Dao
+interface CustomTemplateDao {
+    @Query("SELECT * FROM custom_templates ORDER BY createdAtMs DESC")
+    fun observeAll(): Flow<List<CustomTemplateEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CustomTemplateEntity)
+
+    @Query("DELETE FROM custom_templates WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
-    entities = [ProjectEntity::class, MediaAssetEntity::class],
-    version = 1,
+    entities = [ProjectEntity::class, MediaAssetEntity::class, CustomTemplateEntity::class],
+    version = 2,
     exportSchema = false,
 )
 abstract class DanteDatabase : RoomDatabase() {
     abstract fun projectDao(): ProjectDao
     abstract fun mediaAssetDao(): MediaAssetDao
+    abstract fun customTemplateDao(): CustomTemplateDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_templates` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `aspectId` TEXT NOT NULL,
+                        `width` INTEGER NOT NULL,
+                        `height` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `clipCount` INTEGER NOT NULL,
+                        `thumbnailUri` TEXT,
+                        `timelineJson` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: DanteDatabase? = null
 
@@ -93,7 +144,7 @@ abstract class DanteDatabase : RoomDatabase() {
                     context.applicationContext,
                     DanteDatabase::class.java,
                     "dante_cut.db",
-                ).fallbackToDestructiveMigration(true).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2).fallbackToDestructiveMigration(true).build().also { INSTANCE = it }
             }
     }
 }

@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.engine.TimelineEngine
 import com.example.model.AppSettings
+import com.example.model.CustomTemplateSummary
 import com.example.model.DanteCatalogs
 import com.example.model.MediaAsset
 import com.example.model.MediaKind
@@ -81,6 +82,7 @@ import com.example.ui.viewmodel.DanteViewModel
 @Composable
 fun TemplateScreen(
     viewModel: DanteViewModel,
+    customTemplates: List<CustomTemplateSummary> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     var selectedCategory by remember { mutableStateOf("Semua") }
@@ -98,6 +100,53 @@ fun TemplateScreen(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Template Offline", style = MaterialTheme.typography.headlineMedium)
                 Text("${filtered.size} template siap pakai tanpa internet atau watermark.", style = MaterialTheme.typography.bodySmall)
+                CustomTemplateBadge(count = customTemplates.size)
+            }
+        }
+        if (customTemplates.isNotEmpty()) {
+            item {
+                Text("Template Saya", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+            }
+            items(customTemplates, key = { it.id }) { ct ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = DantePanelAlt,
+                    border = BorderStroke(1.dp, DanteAccent.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(DantePanel),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (!ct.thumbnailUri.isNullOrBlank()) {
+                                    AsyncImage(model = ct.thumbnailUri, contentDescription = ct.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                } else {
+                                    Icon(Icons.Outlined.Movie, contentDescription = null, tint = DanteAccent)
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(ct.name, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${ct.aspectId} • ${ct.clipCount} klip • ${TimelineEngine.formatDuration(ct.durationMs)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            IconButton(onClick = { viewModel.deleteCustomTemplate(ct.id) }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Hapus template", tint = DanteDanger)
+                            }
+                        }
+                        Button(
+                            onClick = { viewModel.useCustomTemplate(ct) },
+                            colors = ButtonDefaults.buttonColors(containerColor = DanteAccent, contentColor = DanteAccentText),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                        ) {
+                            Text("Gunakan Template Saya", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
             }
         }
         item {

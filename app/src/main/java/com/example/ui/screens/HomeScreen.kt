@@ -41,7 +41,9 @@ import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
@@ -49,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -81,10 +84,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.engine.TimelineEngine
+import com.example.model.CustomTemplateSummary
 import com.example.model.DanteCatalogs
 import com.example.model.HomeTab
 import com.example.model.MediaAsset
+import com.example.model.ProjectSort
 import com.example.model.ProjectSummary
+import com.example.ui.components.StudioPill
 import com.example.ui.theme.DanteAccent
 import com.example.ui.theme.DanteAccentBg
 import com.example.ui.theme.DanteAccentSoft
@@ -107,6 +113,7 @@ fun HomeShellScreen(
     viewModel: DanteViewModel,
     activeTab: HomeTab,
     projects: List<ProjectSummary>,
+    customTemplates: List<CustomTemplateSummary> = emptyList(),
     mediaAssets: List<MediaAsset>,
     cacheSizeBytes: Long,
     settings: com.example.model.AppSettings,
@@ -156,6 +163,7 @@ fun HomeShellScreen(
                         activeTab = activeTab,
                         viewModel = viewModel,
                         projects = projects,
+                        customTemplates = customTemplates,
                         mediaAssets = mediaAssets,
                         settings = settings,
                         cacheSizeBytes = cacheSizeBytes,
@@ -200,6 +208,7 @@ fun HomeShellScreen(
                     activeTab = activeTab,
                     viewModel = viewModel,
                     projects = projects,
+                    customTemplates = customTemplates,
                     mediaAssets = mediaAssets,
                     settings = settings,
                     cacheSizeBytes = cacheSizeBytes,
@@ -254,6 +263,16 @@ fun HomeShellScreen(
                 ) {
                     Text("Duplikat Proyek", color = DanteText, fontWeight = FontWeight.Bold)
                 }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.saveProjectAsTemplate(proj)
+                        menuProject = null
+                    },
+                    border = BorderStroke(1.dp, DanteAccent.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("save_as_template_button"),
+                ) {
+                    Text("Simpan sebagai Template", color = DanteAccent, fontWeight = FontWeight.Bold)
+                }
                 TextButton(
                     onClick = {
                         menuProject = null
@@ -295,6 +314,7 @@ private fun HomeTabContent(
     activeTab: HomeTab,
     viewModel: DanteViewModel,
     projects: List<ProjectSummary>,
+    customTemplates: List<CustomTemplateSummary>,
     mediaAssets: List<MediaAsset>,
     settings: com.example.model.AppSettings,
     cacheSizeBytes: Long,
@@ -310,6 +330,7 @@ private fun HomeTabContent(
         )
         HomeTab.TEMPLATE -> TemplateScreen(
             viewModel = viewModel,
+            customTemplates = customTemplates,
             modifier = modifier,
         )
         HomeTab.LIBRARY -> MediaLibraryScreen(
@@ -495,8 +516,20 @@ private fun EditHomePane(
             }
         }
 
-        // Recent projects
+        // Recent projects with search & sort (Concat feature)
         item {
+            var searchQuery by remember { mutableStateOf("") }
+            var sortMode by remember { mutableStateOf(ProjectSort.UPDATED) }
+            val filteredProjects = remember(projects, searchQuery, sortMode) {
+                val searched = if (searchQuery.isBlank()) projects else projects.filter {
+                    it.name.contains(searchQuery, ignoreCase = true)
+                }
+                when (sortMode) {
+                    ProjectSort.UPDATED -> searched.sortedByDescending { it.updatedAtMs }
+                    ProjectSort.NAME -> searched.sortedBy { it.name.lowercase() }
+                    ProjectSort.DURATION -> searched.sortedByDescending { it.durationMs }
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -504,9 +537,24 @@ private fun EditHomePane(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Proyek Terbaru", style = MaterialTheme.typography.titleLarge)
-                    Text("${projects.size} proyek", style = MaterialTheme.typography.labelMedium)
+                    Text("${filteredProjects.size} proyek", style = MaterialTheme.typography.labelMedium)
                 }
-                if (projects.isEmpty()) {
+                if (projects.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Cari proyek...") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = DanteMuted) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("project_search_input"),
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ProjectSort.entries) { mode ->
+                            StudioPill(mode.label, selected = sortMode == mode, onClick = { sortMode = mode })
+                        }
+                    }
+                }
+                if (filteredProjects.isEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = DantePanel,
@@ -520,14 +568,15 @@ private fun EditHomePane(
                         ) {
                             Icon(Icons.Outlined.FolderCopy, contentDescription = null, tint = DanteMuted)
                             Text(
-                                "Belum ada proyek. Ketuk Video Baru atau Mulai dengan Media Sampel.",
+                                if (projects.isEmpty()) "Belum ada proyek. Ketuk Video Baru atau Mulai dengan Media Sampel."
+                                else "Tidak ada proyek yang cocok dengan pencarian \"$searchQuery\".",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
                     }
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(projects, key = { it.id }) { proj ->
+                        items(filteredProjects, key = { it.id }) { proj ->
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = DantePanel,
@@ -585,7 +634,12 @@ private fun EditHomePane(
                                                 maxLines = 1,
                                             )
                                         }
-                                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = DanteMuted, modifier = Modifier.size(18.dp))
+                                        IconButton(
+                                            onClick = { onOpenProjectMenu(proj) },
+                                            modifier = Modifier.testTag("project_menu_${proj.id}"),
+                                        ) {
+                                            Icon(Icons.Rounded.MoreVert, contentDescription = "Menu ${proj.name}", tint = DanteMuted, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                 }
                             }

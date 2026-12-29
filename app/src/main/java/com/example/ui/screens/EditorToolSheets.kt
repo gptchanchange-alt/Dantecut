@@ -25,9 +25,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.MergeType
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -38,14 +43,13 @@ import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.outlined.VolumeOff
-import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
@@ -63,8 +67,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,8 +87,12 @@ import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import com.example.engine.TimelineEngine
 import com.example.model.ColorGrade
+import com.example.model.ConcatCatalogs
 import com.example.model.DanteCatalogs
 import com.example.model.DockCategoryId
+import com.example.model.ExportCodec
+import com.example.model.ExportOptions
+import com.example.model.ExportQuality
 import com.example.model.ExportUiState
 import com.example.model.MediaAsset
 import com.example.model.MediaKind
@@ -147,14 +157,17 @@ fun EditorToolPanel(
                 item {
                     when (category) {
                         DockCategoryId.EDIT -> EditToolBody(viewModel, selectedClip)
-                        DockCategoryId.AUDIO -> AudioToolBody(viewModel, selectedClip, mediaAssets, voiceover)
+                        DockCategoryId.AUDIO -> AudioToolBody(viewModel, timeline, selectedClip, mediaAssets, voiceover)
                         DockCategoryId.TEXT -> TextToolBody(viewModel, selectedClip, asSubtitle = false)
                         DockCategoryId.CAPTIONS -> CaptionsToolBody(viewModel, selectedClip)
                         DockCategoryId.EFFECTS -> EffectsToolBody(viewModel, selectedClip)
                         DockCategoryId.OVERLAY -> OverlayToolBody(viewModel, selectedClip, mediaAssets)
                         DockCategoryId.FILTER -> FilterLutToolBody(viewModel, selectedClip)
                         DockCategoryId.ADJUST -> AdjustColorToolBody(viewModel, selectedClip)
-                        DockCategoryId.STICKER -> StickerDrawToolBody(viewModel, drawMode, drawColorHex, drawWidthDp, timeline.strokes.size)
+                        DockCategoryId.STICKER -> StickerDrawToolBody(viewModel, selectedClip, drawMode, drawColorHex, drawWidthDp, timeline.strokes.size)
+                        DockCategoryId.BACKGROUND -> BackgroundToolBody(viewModel, timeline)
+                        DockCategoryId.KEYFRAME -> KeyframeToolBody(viewModel, timeline, selectedClip)
+                        DockCategoryId.COVER -> CoverToolBody(viewModel, timeline)
                         DockCategoryId.RATIO -> RatioToolBody(viewModel, timeline)
                     }
                 }
@@ -169,7 +182,10 @@ private fun EditToolBody(viewModel: DanteViewModel, clip: TimelineClip?) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item { ActionChipTile("Bagi", Icons.Outlined.ContentCut, { viewModel.splitSelected() }) }
+            item { ActionChipTile("Salin", Icons.Outlined.ContentCopy, { viewModel.copySelectedClip() }) }
+            item { ActionChipTile("Tempel", Icons.Outlined.ContentPaste, { viewModel.pasteClipAtPlayhead() }) }
             item { ActionChipTile("Duplikat", Icons.Outlined.ContentCopy, { viewModel.duplicateSelected() }) }
+            item { ActionChipTile("Gabung", Icons.AutoMirrored.Outlined.MergeType, { viewModel.mergeAdjacentClips() }) }
             item { ActionChipTile("Hapus", Icons.Outlined.DeleteOutline, { viewModel.deleteSelected() }, tint = DanteDanger) }
             item { ActionChipTile("Kiri", Icons.AutoMirrored.Rounded.ArrowBack, { viewModel.moveSelectedOrder(-1) }) }
             item { ActionChipTile("Kanan", Icons.AutoMirrored.Rounded.ArrowForward, { viewModel.moveSelectedOrder(1) }) }
@@ -240,6 +256,7 @@ private fun EditToolBody(viewModel: DanteViewModel, clip: TimelineClip?) {
                 StudioPill("Stabilkan", clip.stabilized, { viewModel.updateSelectedClip { it.copy(stabilized = !it.stabilized) } })
                 StudioPill("Putar Mundur", clip.reversed, { viewModel.updateSelectedClip { it.copy(reversed = !it.reversed) } })
             }
+            CropMaskAnimSection(viewModel, clip)
         }
     }
 }
@@ -247,16 +264,19 @@ private fun EditToolBody(viewModel: DanteViewModel, clip: TimelineClip?) {
 @Composable
 private fun AudioToolBody(
     viewModel: DanteViewModel,
+    timeline: TimelineDocument,
     clip: TimelineClip?,
     mediaAssets: List<MediaAsset>,
     voiceover: VoiceoverState,
 ) {
+    val videoTrack = timeline.tracks.firstOrNull { it.kind == TrackKind.VIDEO }
+    val audioTrack = timeline.tracks.firstOrNull { it.kind == TrackKind.AUDIO }
     val context = LocalContext.current
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importMediaAndAppend(listOf(uri), forcedKind = MediaKind.AUDIO)
     }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) viewModel.startVoiceoverRecording()
+        if (granted) viewModel.startVoiceoverWithCountIn()
         else viewModel.showToast("Izin mikrofon diperlukan untuk merekam suara")
     }
 
@@ -264,17 +284,18 @@ private fun AudioToolBody(
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item { ActionChipTile("Impor Audio", Icons.Outlined.MusicNote, { audioPicker.launch(arrayOf("audio/*")) }) }
             item {
+                val active = voiceover.recording || voiceover.countInSeconds > 0
                 ActionChipTile(
-                    label = if (voiceover.recording) "Berhenti" else "Rekam",
-                    icon = if (voiceover.recording) Icons.Outlined.Stop else Icons.Outlined.Mic,
-                    selected = voiceover.recording,
-                    tint = if (voiceover.recording) DanteDanger else DanteAccent,
+                    label = if (active) "Berhenti" else "Rekam",
+                    icon = if (active) Icons.Outlined.Stop else Icons.Outlined.Mic,
+                    selected = active,
+                    tint = if (active) DanteDanger else DanteAccent,
                     onClick = {
-                        if (voiceover.recording) {
+                        if (active) {
                             viewModel.stopVoiceoverRecording(saveToTimeline = true)
                         } else {
                             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                            if (granted) viewModel.startVoiceoverRecording()
+                            if (granted) viewModel.startVoiceoverWithCountIn()
                             else micPermission.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
@@ -289,14 +310,48 @@ private fun AudioToolBody(
                 }
             }
         }
-        if (voiceover.recording) {
-            Surface(color = DanteDanger.copy(alpha = 0.16f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+        if (videoTrack != null || audioTrack != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (videoTrack != null) {
+                    StudioPill(
+                        label = if (videoTrack.muted) "Video Bisu" else "Bisukan Video",
+                        selected = videoTrack.muted,
+                        icon = if (videoTrack.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                        onClick = { viewModel.toggleTrackMute(videoTrack.id) },
+                        modifier = Modifier.weight(1f).testTag("toggle_video_track_mute"),
+                    )
+                }
+                if (audioTrack != null) {
+                    StudioPill(
+                        label = if (audioTrack.muted) "Audio Bisu" else "Bisukan Audio",
+                        selected = audioTrack.muted,
+                        icon = if (audioTrack.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                        onClick = { viewModel.toggleTrackMute(audioTrack.id) },
+                        modifier = Modifier.weight(1f).testTag("toggle_audio_track_mute"),
+                    )
+                }
+            }
+        }
+        if (voiceover.countInSeconds > 0) {
+            Surface(color = DanteAccent.copy(alpha = 0.16f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    "Merekam suara... ${TimelineEngine.formatTimecode(voiceover.elapsedMs)}",
-                    color = DanteDanger,
-                    fontWeight = FontWeight.Bold,
+                    "Mulai merekam dalam ${voiceover.countInSeconds}...",
+                    color = DanteAccent,
+                    fontWeight = FontWeight.ExtraBold,
                     modifier = Modifier.padding(12.dp),
                 )
+            }
+        }
+        if (voiceover.recording) {
+            Surface(color = DanteDanger.copy(alpha = 0.16f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Merekam suara... ${TimelineEngine.formatTimecode(voiceover.elapsedMs)}",
+                        color = DanteDanger,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    AudioLevelMeter(level = voiceover.level)
+                }
             }
         }
         if (clip != null) {
@@ -304,14 +359,28 @@ private fun AudioToolBody(
                 label = "Volume",
                 value = clip.volume,
                 valueRange = 0f..1.5f,
-                onValueChange = { v -> viewModel.updateSelectedClip { it.copy(volume = v) } },
+                onValueChange = { v -> viewModel.updateSelectedClip("vol") { it.copy(volume = v) } },
                 displayText = "${(clip.volume * 100).toInt()}%",
+            )
+            LabeledSlider(
+                label = "Fade In Audio",
+                value = clip.fadeInMs.toFloat(),
+                valueRange = 0f..3000f,
+                onValueChange = { v -> viewModel.updateSelectedClip("fin") { it.copy(fadeInMs = v.toLong()) } },
+                displayText = String.format(Locale.US, "%.1fd", clip.fadeInMs / 1000f),
+            )
+            LabeledSlider(
+                label = "Fade Out Audio",
+                value = clip.fadeOutMs.toFloat(),
+                valueRange = 0f..3000f,
+                onValueChange = { v -> viewModel.updateSelectedClip("fout") { it.copy(fadeOutMs = v.toLong()) } },
+                displayText = String.format(Locale.US, "%.1fd", clip.fadeOutMs / 1000f),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StudioPill(
                     label = if (clip.muted) "Suara Bisu" else "Bisukan",
                     selected = clip.muted,
-                    icon = if (clip.muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+                    icon = if (clip.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
                     onClick = { viewModel.updateSelectedClip { it.copy(muted = !it.muted) } },
                     modifier = Modifier.weight(1f),
                 )
@@ -322,9 +391,23 @@ private fun AudioToolBody(
                     modifier = Modifier.weight(1f),
                 )
             }
-            Text("Efek Suara", style = MaterialTheme.typography.bodySmall, color = DanteText, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StudioPill(
+                    label = "Normalisasi",
+                    selected = clip.loudnessNormalized,
+                    onClick = { viewModel.updateSelectedClip { it.copy(loudnessNormalized = !it.loudnessNormalized) } },
+                    modifier = Modifier.weight(1f),
+                )
+                StudioPill(
+                    label = "Perjelas Suara",
+                    selected = clip.voiceEnhance,
+                    onClick = { viewModel.updateSelectedClip { it.copy(voiceEnhance = !it.voiceEnhance) } },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text("Efek Suara (${ConcatCatalogs.VOICE_FX_25.size})", style = MaterialTheme.typography.bodySmall, color = DanteText, fontWeight = FontWeight.Bold)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(DanteCatalogs.VOICE_FX) { (id, label) ->
+                items(ConcatCatalogs.VOICE_FX_25) { (id, label) ->
                     StudioPill(label, selected = clip.voiceFx == id, onClick = { viewModel.updateSelectedClip { it.copy(voiceFx = id) } })
                 }
             }
@@ -397,13 +480,17 @@ private fun TextToolBody(viewModel: DanteViewModel, clip: TimelineClip?, asSubti
                 }
             }
         }
+        val isTextSelected = clip != null && (clip.kind == TrackKind.TEXT || clip.kind == TrackKind.SUBTITLE)
         Text("Font Bundled (10)", style = MaterialTheme.typography.bodySmall, color = DanteText, fontWeight = FontWeight.Bold)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(DanteCatalogs.FONT_CATALOG) { font ->
                 StudioPill(
                     label = font.name,
-                    selected = clip?.fontId == font.id,
-                    onClick = { viewModel.updateSelectedClip { it.copy(fontId = font.id) } },
+                    selected = isTextSelected && clip.fontId == font.id,
+                    onClick = {
+                        if (isTextSelected) viewModel.updateSelectedClip { it.copy(fontId = font.id) }
+                        else viewModel.showToast("Pilih atau tambahkan teks terlebih dahulu")
+                    },
                 )
             }
         }
@@ -412,22 +499,32 @@ private fun TextToolBody(viewModel: DanteViewModel, clip: TimelineClip?, asSubti
             items(DanteCatalogs.TEXT_ANIMATIONS) { (id, label) ->
                 StudioPill(
                     label = label,
-                    selected = clip?.textAnimationIn == id,
-                    onClick = { viewModel.updateSelectedClip { it.copy(textAnimationIn = id) } },
+                    selected = isTextSelected && clip.textAnimationIn == id,
+                    onClick = {
+                        if (isTextSelected) viewModel.updateSelectedClip { it.copy(textAnimationIn = id) }
+                        else viewModel.showToast("Pilih atau tambahkan teks terlebih dahulu")
+                    },
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Warna", style = MaterialTheme.typography.bodySmall, color = DanteText, fontWeight = FontWeight.Bold)
             colors.forEach { hex ->
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(32.dp)
                         .background(Color(hex), CircleShape)
-                        .border(2.dp, if (clip?.textColorHex == hex) DanteAccent else DanteLine, CircleShape)
-                        .clickable { viewModel.updateSelectedClip { it.copy(textColorHex = hex) } },
+                        .border(2.dp, if (isTextSelected && clip.textColorHex == hex) DanteAccent else DanteLine, CircleShape)
+                        .clickable {
+                            if (isTextSelected) viewModel.updateSelectedClip { it.copy(textColorHex = hex) }
+                            else viewModel.showToast("Pilih atau tambahkan teks terlebih dahulu")
+                        },
                 )
             }
+        }
+        if (isTextSelected) {
+            RichTextStyleSection(viewModel, clip)
         }
     }
 }
@@ -455,7 +552,11 @@ private fun CaptionsToolBody(viewModel: DanteViewModel, clip: TimelineClip?) {
                         putExtra(Intent.EXTRA_TEXT, srt)
                         putExtra(Intent.EXTRA_SUBJECT, "DanteCut_Subtitles.srt")
                     }
-                    context.startActivity(Intent.createChooser(shareIntent, "Bagikan Subtitle .SRT"))
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Bagikan Subtitle .SRT"))
+                    }.onFailure {
+                        viewModel.showToast("Tidak ada aplikasi untuk membagikan file SRT")
+                    }
                 }
             },
             border = BorderStroke(1.dp, DanteLine),
@@ -643,6 +744,7 @@ private fun AdjustColorToolBody(viewModel: DanteViewModel, clip: TimelineClip?) 
 @Composable
 private fun StickerDrawToolBody(
     viewModel: DanteViewModel,
+    selectedClip: TimelineClip?,
     drawMode: Boolean,
     drawColorHex: Long,
     drawWidthDp: Float,
@@ -666,10 +768,11 @@ private fun StickerDrawToolBody(
             )
         }
         if (drawMode) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 brushColors.forEach { hex ->
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(32.dp)
                             .background(Color(hex), CircleShape)
                             .border(2.dp, if (drawColorHex == hex) DanteAccent else DanteLine, CircleShape)
@@ -703,6 +806,30 @@ private fun StickerDrawToolBody(
                 }
             }
         }
+        ShapePickerSection(viewModel)
+        if (selectedClip?.kind == TrackKind.SHAPE) {
+            Text("Gaya Bentuk Terpilih", style = MaterialTheme.typography.bodySmall, color = DanteText, fontWeight = FontWeight.Bold)
+            LabeledSlider(
+                label = "Tebal Garis Tepi",
+                value = selectedClip.shapeStrokeWidth,
+                valueRange = 0f..12f,
+                onValueChange = { w -> viewModel.updateSelectedClip("shp_sw") { it.copy(shapeStrokeWidth = w) } },
+                displayText = "${selectedClip.shapeStrokeWidth.toInt()} px",
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Warna Tepi", style = MaterialTheme.typography.labelSmall, color = DanteMuted)
+                brushColors.forEach { hex ->
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(28.dp)
+                            .background(Color(hex), CircleShape)
+                            .border(2.dp, if (selectedClip.shapeStrokeHex == hex) DanteAccent else DanteLine, CircleShape)
+                            .clickable { viewModel.updateSelectedClip { it.copy(shapeStrokeHex = hex) } },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -727,13 +854,35 @@ fun ExportBottomSheet(
     timeline: TimelineDocument,
     exportState: ExportUiState,
     onDismiss: () -> Unit,
-    onStartExport: (com.example.model.SocialExportPreset) -> Unit,
+    onStartExport: (ExportOptions) -> Unit,
     onCancelExport: () -> Unit,
 ) {
-    var selectedPreset by remember { mutableStateOf(DanteCatalogs.SOCIAL_PRESETS.first { it.id == "tiktok" }) }
-    val estBytes = remember(selectedPreset, timeline.durationMs) {
-        val sec = (timeline.durationMs.coerceAtLeast(3000L) / 1000.0)
-        ((selectedPreset.videoBitrateBps + 128_000.0) / 8.0 * sec).toLong()
+    var selectedPreset by remember(timeline.aspectId) {
+        mutableStateOf(
+            DanteCatalogs.SOCIAL_PRESETS.firstOrNull { it.aspectId == timeline.aspectId }
+                ?: DanteCatalogs.SOCIAL_PRESETS.first { it.id == "tiktok" }
+        )
+    }
+    var selectedShortSide by remember { mutableIntStateOf(1080) }
+    var selectedFps by remember { mutableIntStateOf(30) }
+    var selectedCodec by remember { mutableStateOf(ExportCodec.H264) }
+    var selectedQuality by remember { mutableStateOf(ExportQuality.MEDIUM) }
+
+    val (outW, outH) = remember(selectedShortSide, selectedPreset.aspectId) {
+        ConcatCatalogs.resolutionDimsForAspect(selectedShortSide, selectedPreset.aspectId)
+    }
+    val currentOptions = remember(outW, outH, selectedFps, selectedCodec, selectedQuality, selectedPreset.name) {
+        ExportOptions(
+            width = outW,
+            height = outH,
+            fps = selectedFps,
+            codec = selectedCodec,
+            quality = selectedQuality,
+            presetName = selectedPreset.name,
+        )
+    }
+    val estBytes = remember(currentOptions, timeline.durationMs) {
+        currentOptions.estimateBytes(timeline.durationMs)
     }
 
     ModalBottomSheet(
@@ -744,9 +893,10 @@ fun ExportBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Ekspor MP4 • $projectName", style = MaterialTheme.typography.titleLarge)
             Text("Tanpa Watermark • Media3 Transformer Native", style = MaterialTheme.typography.bodySmall, color = DanteAccentSoft)
@@ -793,7 +943,9 @@ fun ExportBottomSheet(
                                         putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(exportState.outputUri))
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
-                                    context.startActivity(Intent.createChooser(share, "Bagikan Video"))
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(share, "Bagikan Video"))
+                                    }
                                 },
                                 border = BorderStroke(1.dp, DanteAccent),
                                 modifier = Modifier.weight(1f).height(48.dp),
@@ -817,7 +969,7 @@ fun ExportBottomSheet(
                         Text(exportState.message, color = DanteDanger, modifier = Modifier.padding(14.dp))
                     }
                     Button(
-                        onClick = { onStartExport(selectedPreset) },
+                        onClick = { onStartExport(currentOptions) },
                         colors = ButtonDefaults.buttonColors(containerColor = DanteAccent, contentColor = DanteAccentText),
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
@@ -835,9 +987,27 @@ fun ExportBottomSheet(
                             )
                         }
                     }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ConcatCatalogs.EXPORT_RESOLUTIONS) { (label, side) ->
+                            StudioPill(label, selected = selectedShortSide == side, onClick = { selectedShortSide = side })
+                        }
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ConcatCatalogs.EXPORT_FPS_OPTIONS) { fps ->
+                            StudioPill("$fps fps", selected = selectedFps == fps, onClick = { selectedFps = fps })
+                        }
+                        items(ExportCodec.entries) { codec ->
+                            StudioPill(codec.label, selected = selectedCodec == codec, onClick = { selectedCodec = codec })
+                        }
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ExportQuality.entries) { q ->
+                            StudioPill("Kualitas ${q.label}", selected = selectedQuality == q, onClick = { selectedQuality = q })
+                        }
+                    }
                     Surface(color = DantePanelAlt, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("${selectedPreset.width}×${selectedPreset.height} • ${selectedPreset.fps} fps • H.264/AAC", fontWeight = FontWeight.Bold)
+                            Text("${outW}×${outH} • $selectedFps fps • ${selectedCodec.label}/AAC", fontWeight = FontWeight.Bold)
                             Text(
                                 "Durasi ${TimelineEngine.formatDuration(timeline.durationMs)} • Estimasi ${TimelineEngine.formatFileSize(estBytes)}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -845,7 +1015,7 @@ fun ExportBottomSheet(
                         }
                     }
                     Button(
-                        onClick = { onStartExport(selectedPreset) },
+                        onClick = { onStartExport(currentOptions) },
                         colors = ButtonDefaults.buttonColors(containerColor = DanteAccent, contentColor = DanteAccentText),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("start_export_button"),

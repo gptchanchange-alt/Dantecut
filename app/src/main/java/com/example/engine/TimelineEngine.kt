@@ -6,6 +6,7 @@ import com.example.model.ColorGrade
 import com.example.model.DanteCatalogs
 import com.example.model.DrawingPoint
 import com.example.model.DrawingStroke
+import com.example.model.KeyframeSpec
 import com.example.model.MediaAsset
 import com.example.model.MediaKind
 import com.example.model.OfflineTemplate
@@ -13,6 +14,7 @@ import com.example.model.SpeedCurvePoint
 import com.example.model.StackedEffect
 import com.example.model.TimelineClip
 import com.example.model.TimelineDocument
+import com.example.model.TimelineTrack
 import com.example.model.TrackKind
 import com.example.model.TransitionSpec
 import org.json.JSONArray
@@ -207,7 +209,11 @@ object TimelineEngine {
 
         val leftDuration = splitPoint - clip.startMs
         val rightDuration = clip.endMs - splitPoint
-        val left = clip.copy(durationMs = leftDuration)
+        val leftKeyframes = clip.keyframes.filter { it.timeMs <= leftDuration }
+        val rightKeyframes = clip.keyframes
+            .filter { it.timeMs >= leftDuration }
+            .map { it.copy(id = newId("kf"), timeMs = (it.timeMs - leftDuration).coerceIn(0L, rightDuration)) }
+        val left = clip.copy(durationMs = leftDuration, keyframes = leftKeyframes)
         val right = clip.copy(
             id = newId("clip"),
             startMs = splitPoint,
@@ -215,6 +221,7 @@ object TimelineEngine {
             trimStartMs = (clip.trimStartMs + (leftDuration * clip.speed).toLong()).coerceAtMost(clip.sourceDurationMs.coerceAtLeast(500L)),
             label = "${clip.label.take(18)} (2)",
             transitionIn = null,
+            keyframes = rightKeyframes,
         )
         val updated = doc.clips.flatMap { if (it.id == clip.id) listOf(left, right) else listOf(it) }
         return doc.copy(clips = updated, selectedClipId = right.id) to true
@@ -245,8 +252,8 @@ object TimelineEngine {
         val clipId = doc.selectedClipId ?: return doc to false
         val target = doc.clips.firstOrNull { it.id == clipId } ?: return doc to false
         var remaining = doc.clips.filterNot { it.id == clipId }
-        // Ripple-close main VIDEO track so there are no unintended black gaps
-        if (target.kind == TrackKind.VIDEO) {
+        // Ripple-close main VIDEO track when rippleDelete or magneticTimeline is enabled
+        if (target.kind == TrackKind.VIDEO && (doc.rippleDelete || doc.magneticTimeline)) {
             val sortedVideo = remaining.filter { it.trackId == target.trackId }.sortedBy { it.startMs }
             var cursor = 0L
             val reflowed = sortedVideo.map { c ->
@@ -297,18 +304,18 @@ object TimelineEngine {
         val target = doc.clips.firstOrNull { it.id == clipId } ?: return doc
         val trimmed = run {
             val newTrimStart = (target.trimStartMs + startDeltaMs).let { candidate ->
-                if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER) {
+                if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER || target.kind == TrackKind.SHAPE) {
                     0L
                 } else {
                     candidate.coerceIn(0L, (target.sourceDurationMs - 500L).coerceAtLeast(0L))
                 }
             }
-            val effectiveStartDelta = if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER) {
+            val effectiveStartDelta = if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER || target.kind == TrackKind.SHAPE) {
                 startDeltaMs
             } else {
                 newTrimStart - target.trimStartMs
             }
-            val maxAllowedDur = if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER || target.frozen) {
+            val maxAllowedDur = if (isImageClip || target.kind == TrackKind.TEXT || target.kind == TrackKind.SUBTITLE || target.kind == TrackKind.STICKER || target.kind == TrackKind.SHAPE || target.frozen) {
                 60_000L
             } else {
                 ((target.sourceDurationMs - newTrimStart) / target.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(500L)
@@ -322,8 +329,8 @@ object TimelineEngine {
             )
         }
         var updated = doc.clips.map { if (it.id == clipId) trimmed else it }
-        // Keep main video track contiguous so trimming never leaves dead gaps or overlapping clips
-        if (target.kind == TrackKind.VIDEO) {
+        // Keep main video track contiguous when magnetic timeline is enabled
+        if (target.kind == TrackKind.VIDEO && doc.magneticTimeline) {
             val sortedVideo = updated.filter { it.trackId == target.trackId }.sortedBy { it.startMs }
             var cursor = 0L
             val reflowed = sortedVideo.map { c ->
@@ -543,7 +550,8 @@ object TimelineEngine {
     }
 
     fun importSubtitlesSrt(doc: TimelineDocument, raw: String): Pair<TimelineDocument, Int> {
-        val blocks = raw.replace("\r\n", "\n").split(Regex("\n\\s*\n")).filter { it.isNotBlank() }
+        val cleaned = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
+        val blocks = cleaned.split(Regex("\n\\s*\n")).filter { it.isNotBlank() }
         var nextDoc = doc
         var count = 0
         val regex = Regex("(\\d{2}):(\\d{2}):(\\d{2})[,.](\\d{3})\\s*-->\\s*(\\d{2}):(\\d{2}):(\\d{2})[,.](\\d{3})")
@@ -611,6 +619,27 @@ object TimelineEngine {
         root.put("width", doc.width)
         root.put("height", doc.height)
         root.put("fps", doc.fps)
+        root.put("canvasBgMode", doc.canvasBgMode)
+        root.put("canvasBgColorHex", doc.canvasBgColorHex)
+        root.put("canvasBgColor2Hex", doc.canvasBgColor2Hex)
+        root.put("coverImageUri", doc.coverImageUri ?: JSONObject.NULL)
+        root.put("coverTimeMs", doc.coverTimeMs)
+        root.put("magneticTimeline", doc.magneticTimeline)
+        root.put("rippleDelete", doc.rippleDelete)
+
+        val tracksArr = JSONArray()
+        doc.tracks.forEach { t ->
+            tracksArr.put(
+                JSONObject().apply {
+                    put("id", t.id)
+                    put("kind", t.kind.name)
+                    put("name", t.name)
+                    put("muted", t.muted)
+                    put("hidden", t.hidden)
+                }
+            )
+        }
+        root.put("tracks", tracksArr)
 
         val clipsArr = JSONArray()
         doc.clips.forEach { c ->
@@ -639,6 +668,8 @@ object TimelineEngine {
             o.put("fadeOutMs", c.fadeOutMs)
             o.put("voiceFx", c.voiceFx)
             o.put("noiseReduction", c.noiseReduction)
+            o.put("loudnessNormalized", c.loudnessNormalized)
+            o.put("voiceEnhance", c.voiceEnhance)
             o.put("reversed", c.reversed)
             o.put("frozen", c.frozen)
             o.put("stabilized", c.stabilized)
@@ -647,16 +678,53 @@ object TimelineEngine {
             o.put("posY", c.posY.toDouble())
             o.put("scale", c.scale.toDouble())
             o.put("rotationDeg", c.rotationDeg.toDouble())
+            o.put("flipH", c.flipH)
+            o.put("flipV", c.flipV)
+            o.put("cropMode", c.cropMode)
+            o.put("cropLeft", c.cropLeft.toDouble())
+            o.put("cropTop", c.cropTop.toDouble())
+            o.put("cropRight", c.cropRight.toDouble())
+            o.put("cropBottom", c.cropBottom.toDouble())
             o.put("blendMode", c.blendMode)
             o.put("maskMode", c.maskMode)
+            o.put("maskSoftness", c.maskSoftness.toDouble())
+            o.put("maskInvert", c.maskInvert)
+            o.put("animationOut", c.animationOut)
+            o.put("animationLoop", c.animationLoop)
+            o.put("animationDurationMs", c.animationDurationMs)
+            val kfArr = JSONArray()
+            c.keyframes.forEach { kf ->
+                kfArr.put(
+                    JSONObject().apply {
+                        put("id", kf.id)
+                        put("timeMs", kf.timeMs)
+                        put("posX", kf.posX.toDouble())
+                        put("posY", kf.posY.toDouble())
+                        put("scale", kf.scale.toDouble())
+                        put("rotationDeg", kf.rotationDeg.toDouble())
+                        put("opacity", kf.opacity.toDouble())
+                        put("volume", kf.volume.toDouble())
+                    }
+                )
+            }
+            o.put("keyframes", kfArr)
             o.put("textContent", c.textContent)
             o.put("textColorHex", c.textColorHex)
             o.put("textBgHex", c.textBgHex)
+            o.put("textOutlineColorHex", c.textOutlineColorHex)
+            o.put("textOutlineWidth", c.textOutlineWidth.toDouble())
+            o.put("textShadowEnabled", c.textShadowEnabled)
+            o.put("textGlowEnabled", c.textGlowEnabled)
+            o.put("textAlign", c.textAlign)
             o.put("fontId", c.fontId)
             o.put("fontSizeSp", c.fontSizeSp.toDouble())
             o.put("textAnimationIn", c.textAnimationIn)
             o.put("stickerId", c.stickerId ?: JSONObject.NULL)
             o.put("stickerGlyph", c.stickerGlyph ?: JSONObject.NULL)
+            o.put("shapeKind", c.shapeKind ?: JSONObject.NULL)
+            o.put("shapeColorHex", c.shapeColorHex)
+            o.put("shapeStrokeHex", c.shapeStrokeHex)
+            o.put("shapeStrokeWidth", c.shapeStrokeWidth.toDouble())
 
             val g = JSONObject()
             g.put("brightness", c.colorGrade.brightness.toDouble())
@@ -772,6 +840,24 @@ object TimelineEngine {
                 val beats = List(beatArr.length()) { beatArr.optLong(it) }
                 val kind = runCatching { TrackKind.valueOf(o.optString("kind", "VIDEO")) }.getOrDefault(TrackKind.VIDEO)
 
+                val kfList = mutableListOf<KeyframeSpec>()
+                val kfArr = o.optJSONArray("keyframes") ?: JSONArray()
+                for (k in 0 until kfArr.length()) {
+                    val ko = kfArr.getJSONObject(k)
+                    kfList.add(
+                        KeyframeSpec(
+                            id = ko.optString("id", newId("kf")),
+                            timeMs = ko.optLong("timeMs", 0L).coerceAtLeast(0L),
+                            posX = ko.optDouble("posX", 0.5).toFloat().coerceIn(0.02f, 0.98f),
+                            posY = ko.optDouble("posY", 0.5).toFloat().coerceIn(0.02f, 0.98f),
+                            scale = ko.optDouble("scale", 1.0).toFloat().coerceIn(0.25f, 3f),
+                            rotationDeg = ko.optDouble("rotationDeg", 0.0).toFloat().coerceIn(-180f, 180f),
+                            opacity = ko.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                            volume = ko.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1.5f),
+                        )
+                    )
+                }
+
                 clips.add(
                     TimelineClip(
                         id = o.optString("id", newId("clip")),
@@ -790,28 +876,52 @@ object TimelineEngine {
                         speedCurve = speedCurve,
                         volume = o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1.5f),
                         muted = o.optBoolean("muted", false),
-                        fadeInMs = o.optLong("fadeInMs", 0L),
-                        fadeOutMs = o.optLong("fadeOutMs", 0L),
+                        fadeInMs = o.optLong("fadeInMs", 0L).coerceAtLeast(0L),
+                        fadeOutMs = o.optLong("fadeOutMs", 0L).coerceAtLeast(0L),
                         voiceFx = o.optString("voiceFx", "normal"),
                         noiseReduction = o.optBoolean("noiseReduction", false),
+                        loudnessNormalized = o.optBoolean("loudnessNormalized", false),
+                        voiceEnhance = o.optBoolean("voiceEnhance", false),
                         reversed = o.optBoolean("reversed", false),
                         frozen = o.optBoolean("frozen", false),
                         stabilized = o.optBoolean("stabilized", false),
-                        opacity = o.optDouble("opacity", 1.0).toFloat().coerceIn(0.1f, 1f),
-                        posX = o.optDouble("posX", 0.5).toFloat().coerceIn(0.05f, 0.95f),
-                        posY = o.optDouble("posY", 0.5).toFloat().coerceIn(0.05f, 0.95f),
+                        opacity = o.optDouble("opacity", 1.0).toFloat().coerceIn(0.05f, 1f),
+                        posX = o.optDouble("posX", 0.5).toFloat().coerceIn(0.02f, 0.98f),
+                        posY = o.optDouble("posY", 0.5).toFloat().coerceIn(0.02f, 0.98f),
                         scale = o.optDouble("scale", 1.0).toFloat().coerceIn(0.25f, 3f),
                         rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat().coerceIn(-180f, 180f),
+                        flipH = o.optBoolean("flipH", false),
+                        flipV = o.optBoolean("flipV", false),
+                        cropMode = o.optString("cropMode", "free"),
+                        cropLeft = o.optDouble("cropLeft", 0.0).toFloat().coerceIn(0f, 0.45f),
+                        cropTop = o.optDouble("cropTop", 0.0).toFloat().coerceIn(0f, 0.45f),
+                        cropRight = o.optDouble("cropRight", 0.0).toFloat().coerceIn(0f, 0.45f),
+                        cropBottom = o.optDouble("cropBottom", 0.0).toFloat().coerceIn(0f, 0.45f),
                         blendMode = o.optString("blendMode", "normal"),
                         maskMode = o.optString("maskMode", "none"),
+                        maskSoftness = o.optDouble("maskSoftness", 0.0).toFloat().coerceIn(0f, 1f),
+                        maskInvert = o.optBoolean("maskInvert", false),
+                        animationOut = o.optString("animationOut", "none"),
+                        animationLoop = o.optString("animationLoop", "none"),
+                        animationDurationMs = o.optLong("animationDurationMs", 450L).coerceIn(150L, 5000L),
+                        keyframes = kfList,
                         textContent = o.optString("textContent", ""),
                         textColorHex = o.optLong("textColorHex", 0xFFFFFFFF),
                         textBgHex = o.optLong("textBgHex", 0x00000000),
+                        textOutlineColorHex = o.optLong("textOutlineColorHex", 0x00000000),
+                        textOutlineWidth = o.optDouble("textOutlineWidth", 0.0).toFloat().coerceIn(0f, 12f),
+                        textShadowEnabled = o.optBoolean("textShadowEnabled", false),
+                        textGlowEnabled = o.optBoolean("textGlowEnabled", false),
+                        textAlign = o.optString("textAlign", "center"),
                         fontId = o.optString("fontId", "plus-jakarta-sans"),
-                        fontSizeSp = o.optDouble("fontSizeSp", 26.0).toFloat(),
+                        fontSizeSp = o.optDouble("fontSizeSp", 26.0).toFloat().coerceIn(10f, 96f),
                         textAnimationIn = o.optString("textAnimationIn", "pudar-halus"),
                         stickerId = o.optString("stickerId").takeIf { it.isNotBlank() && it != "null" },
                         stickerGlyph = o.optString("stickerGlyph").takeIf { it.isNotBlank() && it != "null" },
+                        shapeKind = o.optString("shapeKind").takeIf { it.isNotBlank() && it != "null" },
+                        shapeColorHex = o.optLong("shapeColorHex", 0xFF06B6D4),
+                        shapeStrokeHex = o.optLong("shapeStrokeHex", 0xFFFFFFFF),
+                        shapeStrokeWidth = o.optDouble("shapeStrokeWidth", 0.0).toFloat().coerceIn(0f, 16f),
                         colorGrade = grade,
                         effects = fxList,
                         transitionIn = tr,
@@ -837,18 +947,48 @@ object TimelineEngine {
                     )
                 )
             }
+            val defaults = TimelineDocument.defaultTracks()
+            val tracksArr = root.optJSONArray("tracks")
+            val parsedTracks = if (tracksArr != null && tracksArr.length() > 0) {
+                val byId = mutableMapOf<String, TimelineTrack>()
+                for (i in 0 until tracksArr.length()) {
+                    val to = tracksArr.getJSONObject(i)
+                    val id = to.optString("id")
+                    val kind = runCatching { TrackKind.valueOf(to.optString("kind", "VIDEO")) }.getOrDefault(TrackKind.VIDEO)
+                    byId[id] = TimelineTrack(
+                        id = id,
+                        kind = kind,
+                        name = to.optString("name", kind.label),
+                        muted = to.optBoolean("muted", false),
+                        hidden = to.optBoolean("hidden", false),
+                    )
+                }
+                // Ensure newly added default tracks (like SHAPE) are always present for older saved projects
+                defaults.map { def -> byId[def.id] ?: def }
+            } else defaults
+
             val maxDur = clips.maxOfOrNull { it.endMs } ?: 0L
+            val parsedSelectedId = root.optString("selectedClipId")
+                .takeIf { it.isNotBlank() && it != "null" && clips.any { c -> c.id == it } }
+                ?: clips.firstOrNull()?.id
             TimelineDocument(
-                tracks = TimelineDocument.defaultTracks(),
+                tracks = parsedTracks,
                 clips = clips,
                 strokes = strokes,
                 playheadMs = root.optLong("playheadMs", 0L).coerceIn(0L, maxDur),
                 zoomDpPerSec = root.optDouble("zoomDpPerSec", 72.0).toFloat().coerceIn(24f, 220f),
-                selectedClipId = root.optString("selectedClipId").takeIf { it.isNotBlank() && it != "null" },
+                selectedClipId = parsedSelectedId,
                 aspectId = root.optString("aspectId", "9:16"),
                 width = root.optInt("width", 1080),
                 height = root.optInt("height", 1920),
                 fps = root.optInt("fps", 30),
+                canvasBgMode = root.optString("canvasBgMode", "black"),
+                canvasBgColorHex = root.optLong("canvasBgColorHex", 0xFF000000),
+                canvasBgColor2Hex = root.optLong("canvasBgColor2Hex", 0xFF0E2A36),
+                coverImageUri = root.optString("coverImageUri").takeIf { it.isNotBlank() && it != "null" },
+                coverTimeMs = root.optLong("coverTimeMs", 0L).coerceAtLeast(0L),
+                magneticTimeline = root.optBoolean("magneticTimeline", true),
+                rippleDelete = root.optBoolean("rippleDelete", true),
             )
         } catch (_: Exception) {
             TimelineDocument()

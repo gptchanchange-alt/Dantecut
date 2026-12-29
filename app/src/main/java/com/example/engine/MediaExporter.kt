@@ -28,6 +28,7 @@ import androidx.media3.effect.RgbAdjustment
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -35,7 +36,10 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import com.example.model.DanteCatalogs
+import com.example.model.ExportCodec
+import com.example.model.ExportOptions
 import com.example.model.ExportUiState
 import com.example.model.MediaAsset
 import com.example.model.SocialExportPreset
@@ -88,12 +92,41 @@ class MediaExporter(private val context: Context) {
         mediaAssets: List<MediaAsset>,
         preset: SocialExportPreset,
     ) {
+        exportMp4(
+            projectName = projectName,
+            timeline = timeline,
+            mediaAssets = mediaAssets,
+            options = ExportOptions(
+                width = preset.width,
+                height = preset.height,
+                fps = preset.fps,
+                presetName = preset.name,
+            ),
+        )
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun exportMp4(
+        projectName: String,
+        timeline: TimelineDocument,
+        mediaAssets: List<MediaAsset>,
+        options: ExportOptions,
+        fallbackToH264: Boolean = false,
+    ) {
+        if (activeTransformer != null && !fallbackToH264) {
+            return
+        }
+        val videoTrackHidden = timeline.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.hidden == true
+        val videoTrackMuted = timeline.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.muted == true
         val visualClips = timeline.clips
             .filter { it.kind == TrackKind.VIDEO && !it.mediaUri.isNullOrBlank() }
             .sortedBy { it.startMs }
 
-        if (visualClips.isEmpty()) {
-            _state.value = ExportUiState.Error("Tambahkan minimal 1 klip video atau foto ke track Video untuk mengekspor MP4.")
+        if (visualClips.isEmpty() || videoTrackHidden) {
+            _state.value = ExportUiState.Error(
+                if (videoTrackHidden) "Track Video sedang disembunyikan. Tampilkan kembali sebelum mengekspor."
+                else "Tambahkan minimal 1 klip video atau foto ke track Video untuk mengekspor MP4."
+            )
             return
         }
 
@@ -104,9 +137,11 @@ class MediaExporter(private val context: Context) {
         val outFile = File(outDir, fileName)
         activeOutFile = outFile
 
-        // Match preset target resolution aligned to multiples of 2 for H.264 encoder safety
-        val targetW = (preset.width / 2) * 2
-        val targetH = (preset.height / 2) * 2
+        // Match target resolution aligned to multiples of 2 for encoder safety
+        val targetW = ((options.width / 2) * 2).coerceAtLeast(16)
+        val targetH = ((options.height / 2) * 2).coerceAtLeast(16)
+        val activeMime = if (!fallbackToH264 && options.codec == ExportCodec.HEVC) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+        val codecLabel = if (activeMime == MimeTypes.VIDEO_H265) "HEVC" else "H.264"
 
         withContext(Dispatchers.Main) {
             try {
@@ -144,11 +179,13 @@ class MediaExporter(private val context: Context) {
                     val fxList = mutableListOf<Effect>()
                     fxList.add(Presentation.createForWidthAndHeight(targetW, targetH, Presentation.LAYOUT_SCALE_TO_FIT))
 
-                    if (abs(clip.rotationDeg) > 0.5f || abs(clip.scale - 1f) > 0.02f) {
+                    val flipScaleX = (if (clip.flipH) -1f else 1f) * clip.scale.coerceIn(0.4f, 2.5f)
+                    val flipScaleY = (if (clip.flipV) -1f else 1f) * clip.scale.coerceIn(0.4f, 2.5f)
+                    if (abs(clip.rotationDeg) > 0.5f || abs(clip.scale - 1f) > 0.02f || clip.flipH || clip.flipV) {
                         fxList.add(
                             ScaleAndRotateTransformation.Builder()
                                 .setRotationDegrees(-clip.rotationDeg)
-                                .setScale(clip.scale.coerceIn(0.4f, 2.5f), clip.scale.coerceIn(0.4f, 2.5f))
+                                .setScale(flipScaleX, flipScaleY)
                                 .build()
                         )
                     }
@@ -183,22 +220,26 @@ class MediaExporter(private val context: Context) {
                     }
 
                     val builder = EditedMediaItem.Builder(mediaItem)
-                        .setRemoveAudio(clip.muted || isImg || clip.frozen)
+                        .setRemoveAudio(clip.muted || videoTrackMuted || isImg || clip.frozen)
                         .setEffects(Effects(emptyList(), fxList))
                     if (isImg) {
                         builder.setDurationUs(clip.durationMs.coerceAtLeast(800L) * 1000L)
-                        builder.setFrameRate(preset.fps.coerceIn(24, 60))
+                        builder.setFrameRate(options.fps.coerceIn(24, 60))
                     }
                     builder.build()
                 }
 
-                // Burn-in Text, Subtitle, Sticker, and Freehand Drawing overlays cleanly via OverlayEffect
+                // Burn-in Text, Subtitle, Sticker, Shape, and Freehand Drawing overlays (respecting hidden tracks)
+                val visibleTracks = timeline.tracks.filterNot { it.hidden }.map { it.id }.toSet()
                 val hasOverlays = timeline.clips.any {
-                    it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE || it.kind == TrackKind.STICKER
+                    it.trackId in visibleTracks && (
+                        it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE ||
+                            it.kind == TrackKind.STICKER || it.kind == TrackKind.SHAPE
+                        )
                 } || timeline.strokes.isNotEmpty()
 
                 val compEffects = if (hasOverlays) {
-                    val overlay = createTimelineBitmapOverlay(context, timeline, targetW, targetH)
+                    val overlay = createTimelineBitmapOverlay(context, timeline, visibleTracks, targetW, targetH)
                     Effects(emptyList(), listOf(OverlayEffect(listOf(overlay))))
                 } else {
                     Effects.EMPTY
@@ -207,18 +248,22 @@ class MediaExporter(private val context: Context) {
                 val sequences = mutableListOf<EditedMediaItemSequence>()
                 sequences.add(EditedMediaItemSequence.Builder(editedItems).build())
 
-                // Optional separate audio track clips clamped to visual duration so audio never overflows video
+                // Optional separate audio track clips clamped to visual duration and respecting track mute
                 val totalVisualMs = visualClips.sumOf { it.durationMs.coerceAtLeast(500L) }
-                val audioClips = timeline.clips.filter { it.kind == TrackKind.AUDIO && !it.muted && !it.mediaUri.isNullOrBlank() && it.startMs < totalVisualMs }.sortedBy { it.startMs }
+                val audioTrackMuted = timeline.tracks.firstOrNull { it.kind == TrackKind.AUDIO }?.muted == true
+                val audioClips = if (audioTrackMuted) emptyList() else timeline.clips.filter {
+                    it.kind == TrackKind.AUDIO && !it.muted && !it.mediaUri.isNullOrBlank() && it.startMs < totalVisualMs
+                }.sortedBy { it.startMs }
                 if (audioClips.isNotEmpty()) {
                     var audioBudget = totalVisualMs
                     val audioItems = audioClips.mapNotNull { a ->
                         if (audioBudget <= 300L) return@mapNotNull null
                         val maxDur = a.sourceDurationMs.coerceAtLeast(1000L)
                         val startPos = a.trimStartMs.coerceIn(0L, (maxDur - 500L).coerceAtLeast(0L))
-                        val desiredDur = a.durationMs.coerceAtMost(audioBudget)
-                        val endPos = (startPos + desiredDur).coerceIn(startPos + 300L, maxDur)
-                        audioBudget -= (endPos - startPos)
+                        val desiredTimelineDur = a.durationMs.coerceAtMost(audioBudget)
+                        val desiredSourceDur = (desiredTimelineDur * a.speed.coerceAtLeast(0.25f)).toLong().coerceAtLeast(300L)
+                        val endPos = (startPos + desiredSourceDur).coerceIn(startPos + 300L, maxDur)
+                        audioBudget -= desiredTimelineDur.coerceAtMost(endPos - startPos)
                         EditedMediaItem.Builder(
                             MediaItem.Builder()
                                 .setUri(Uri.parse(a.mediaUri))
@@ -256,7 +301,7 @@ class MediaExporter(private val context: Context) {
                                 outputName = fileName,
                                 outputUri = finalUri,
                                 sizeBytes = sizeBytes,
-                                summary = "${targetW}×${targetH} • ${preset.fps}fps • ${visualClips.size} klip • Tanpa Watermark",
+                                summary = "${targetW}×${targetH} • ${options.fps}fps • $codecLabel • ${visualClips.size} klip • Tanpa Watermark",
                             )
                         }
                     }
@@ -269,20 +314,36 @@ class MediaExporter(private val context: Context) {
                         activeTransformer = null
                         outFile.delete()
                         activeOutFile = null
+                        if (!fallbackToH264 && options.codec == ExportCodec.HEVC) {
+                            ioScope.launch {
+                                exportMp4(projectName, timeline, mediaAssets, options.copy(codec = ExportCodec.H264), fallbackToH264 = true)
+                            }
+                            return
+                        }
                         _state.value = ExportUiState.Error(
                             exportException.localizedMessage ?: "Ekspor gagal. Periksa format klip media."
                         )
                     }
                 }
 
+                val encoderFactory = DefaultEncoderFactory.Builder(context)
+                    .setRequestedVideoEncoderSettings(
+                        VideoEncoderSettings.Builder()
+                            .setBitrate(options.effectiveBitrateBps())
+                            .build()
+                    )
+                    .setEnableFallback(true)
+                    .build()
+
                 val transformer = Transformer.Builder(context)
-                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setEncoderFactory(encoderFactory)
+                    .setVideoMimeType(activeMime)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(listener)
                     .build()
 
                 activeTransformer = transformer
-                _state.value = ExportUiState.Running(0.05f, "Merender ${targetW}×${targetH} MP4...")
+                _state.value = ExportUiState.Running(0.05f, "Merender ${targetW}×${targetH} $codecLabel...")
                 transformer.start(composition, outFile.absolutePath)
 
                 val holder = ProgressHolder()
@@ -291,7 +352,7 @@ class MediaExporter(private val context: Context) {
                     if (status == Transformer.PROGRESS_STATE_AVAILABLE) {
                         _state.value = ExportUiState.Running(
                             progress = (holder.progress / 100f).coerceIn(0.05f, 0.99f),
-                            status = "Merender ${holder.progress}% • ${preset.name}",
+                            status = "Merender ${holder.progress}% • ${options.presetName} ($codecLabel)",
                         )
                     }
                     delay(200L)
@@ -309,14 +370,15 @@ class MediaExporter(private val context: Context) {
     private fun createTimelineBitmapOverlay(
         context: Context,
         timeline: TimelineDocument,
+        visibleTracks: Set<String>,
         targetW: Int,
         targetH: Int,
     ): TextureOverlay {
-        // Render crisp overlay bitmap downscaled slightly if 4K for low RAM usage
         val overlayW = targetW.coerceAtMost(1080)
         val overlayH = (overlayW.toFloat() * targetH / targetW.coerceAtLeast(1)).toInt().coerceAtLeast(1)
-        val textClips = timeline.clips.filter { it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE }
-        val stickerClips = timeline.clips.filter { it.kind == TrackKind.STICKER }
+        val textClips = timeline.clips.filter { it.trackId in visibleTracks && (it.kind == TrackKind.TEXT || it.kind == TrackKind.SUBTITLE) }
+        val stickerClips = timeline.clips.filter { it.trackId in visibleTracks && it.kind == TrackKind.STICKER }
+        val shapeClips = timeline.clips.filter { it.trackId in visibleTracks && it.kind == TrackKind.SHAPE }
         val strokes = timeline.strokes
 
         val fontCache = mutableMapOf<String, Typeface>()
@@ -335,19 +397,49 @@ class MediaExporter(private val context: Context) {
         return object : BitmapOverlay() {
             override fun getBitmap(presentationTimeUs: Long): Bitmap {
                 val ms = presentationTimeUs / 1000L
-                val bucket = ms / 80L // Refresh ~12.5fps for text/sticker visibility transitions
+                val bucket = ms / 33L
                 if (bucket == lastDrawnBucket) return bitmap
                 lastDrawnBucket = bucket
 
                 canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+                val scaleFactor = overlayW / 360f
+
+                // Draw shape overlays with matching vector paths and strokes
+                shapeClips.forEach { shp ->
+                    if (ms >= shp.startMs && ms < shp.endMs) {
+                        val ev = ConcatEngineHelpers.evaluateClipAt(shp, ms)
+                        val cx = (ev.posX + ev.offsetXFraction) * overlayW
+                        val cy = (ev.posY + ev.offsetYFraction) * overlayH
+                        val r = 42f * scaleFactor * abs(ev.scaleX).coerceAtLeast(0.1f)
+                        val alphaInt = (ev.opacity * 255).toInt().coerceIn(0, 255)
+                        val shapePath = buildShapePath(shp.shapeKind ?: "circle", cx, cy, r)
+                        canvas.save()
+                        canvas.rotate(ev.rotationDeg, cx, cy)
+                        paint.style = Paint.Style.FILL
+                        paint.color = shp.shapeColorHex.toInt()
+                        paint.alpha = alphaInt
+                        canvas.drawPath(shapePath, paint)
+                        if (shp.shapeStrokeWidth > 0.5f) {
+                            paint.style = Paint.Style.STROKE
+                            paint.color = shp.shapeStrokeHex.toInt()
+                            paint.alpha = alphaInt
+                            paint.strokeWidth = shp.shapeStrokeWidth * scaleFactor
+                            paint.strokeJoin = Paint.Join.ROUND
+                            paint.strokeCap = Paint.Cap.ROUND
+                            canvas.drawPath(shapePath, paint)
+                        }
+                        paint.clearShadowLayer()
+                        canvas.restore()
+                    }
+                }
 
                 // Draw freehand strokes
                 strokes.forEach { stroke ->
                     if (stroke.points.size >= 2) {
                         paint.style = Paint.Style.STROKE
                         paint.color = stroke.colorHex.toInt()
-                        paint.strokeWidth = stroke.widthDp * (overlayW / 360f)
+                        paint.strokeWidth = stroke.widthDp * scaleFactor
                         paint.strokeCap = Paint.Cap.ROUND
                         paint.strokeJoin = Paint.Join.ROUND
                         val path = Path()
@@ -360,43 +452,81 @@ class MediaExporter(private val context: Context) {
                     }
                 }
 
-                // Draw active texts & subtitles
+                // Draw active texts & subtitles with rich styling (outline, shadow, alignment, animation)
                 textClips.forEach { clip: TimelineClip ->
                     if (ms >= clip.startMs && ms < clip.endMs) {
+                        val ev = ConcatEngineHelpers.evaluateClipAt(clip, ms)
                         val content = clip.textContent.ifBlank { clip.label }
-                        paint.style = Paint.Style.FILL
                         paint.typeface = getTypeface(clip.fontId)
-                        paint.textSize = (clip.fontSizeSp * (overlayW / 360f) * clip.scale).coerceIn(18f, 160f)
-                        paint.textAlign = Paint.Align.CENTER
-                        val x = clip.posX * overlayW
-                        val y = clip.posY * overlayH
+                        paint.textSize = (clip.fontSizeSp * scaleFactor * abs(ev.scaleX)).coerceIn(18f, 160f)
+                        paint.textAlign = when (clip.textAlign) {
+                            "left" -> Paint.Align.LEFT
+                            "right" -> Paint.Align.RIGHT
+                            else -> Paint.Align.CENTER
+                        }
+                        val x = (ev.posX + ev.offsetXFraction) * overlayW
+                        val y = (ev.posY + ev.offsetYFraction) * overlayH
                         val textW = paint.measureText(content)
                         val fm = paint.fontMetrics
-                        val padH = 16f * (overlayW / 360f)
-                        val padV = 8f * (overlayW / 360f)
+                        val padH = 16f * scaleFactor
+                        val padV = 8f * scaleFactor
+                        val left = when (paint.textAlign) {
+                            Paint.Align.LEFT -> x - padH
+                            Paint.Align.RIGHT -> x - textW - padH
+                            else -> x - textW / 2f - padH
+                        }
+                        canvas.save()
+                        canvas.rotate(ev.rotationDeg, x, y)
                         if (clip.textBgHex != 0L) {
+                            paint.style = Paint.Style.FILL
                             paint.color = clip.textBgHex.toInt()
+                            paint.alpha = ((Color.alpha(clip.textBgHex.toInt()) / 255f) * ev.opacity * 255f).toInt().coerceIn(0, 255)
                             canvas.drawRoundRect(
-                                RectF(x - textW / 2f - padH, y + fm.ascent - padV, x + textW / 2f + padH, y + fm.descent + padV),
+                                RectF(left, y + fm.ascent - padV, left + textW + padH * 2f, y + fm.descent + padV),
                                 12f,
                                 12f,
                                 paint,
                             )
                         }
+                        if (clip.textOutlineWidth > 0.3f && clip.textOutlineColorHex != 0L) {
+                            paint.style = Paint.Style.STROKE
+                            paint.strokeWidth = clip.textOutlineWidth * scaleFactor
+                            paint.strokeJoin = Paint.Join.ROUND
+                            paint.color = clip.textOutlineColorHex.toInt()
+                            paint.alpha = (ev.opacity * 255).toInt().coerceIn(0, 255)
+                            canvas.drawText(content, x, y, paint)
+                        }
+                        paint.style = Paint.Style.FILL
+                        if (clip.textShadowEnabled || clip.textGlowEnabled) {
+                            val shadowColor = if (clip.textGlowEnabled) clip.textColorHex.toInt() else Color.BLACK
+                            paint.setShadowLayer(if (clip.textGlowEnabled) 18f else 8f, 0f, if (clip.textGlowEnabled) 0f else 4f, shadowColor)
+                        } else {
+                            paint.clearShadowLayer()
+                        }
                         paint.color = clip.textColorHex.toInt()
+                        paint.alpha = (ev.opacity * 255).toInt().coerceIn(0, 255)
                         canvas.drawText(content, x, y, paint)
+                        paint.clearShadowLayer()
+                        canvas.restore()
                     }
                 }
 
                 // Draw active stickers
                 stickerClips.forEach { stk: TimelineClip ->
                     if (ms >= stk.startMs && ms < stk.endMs) {
+                        val ev = ConcatEngineHelpers.evaluateClipAt(stk, ms)
+                        val sx = (ev.posX + ev.offsetXFraction) * overlayW
+                        val sy = (ev.posY + ev.offsetYFraction) * overlayH
+                        canvas.save()
+                        canvas.rotate(ev.rotationDeg, sx, sy)
                         paint.style = Paint.Style.FILL
                         paint.typeface = Typeface.DEFAULT_BOLD
-                        paint.textSize = 42f * (overlayW / 360f) * stk.scale
+                        paint.textSize = (42f * scaleFactor * abs(ev.scaleX)).coerceAtLeast(12f)
                         paint.textAlign = Paint.Align.CENTER
                         paint.color = Color.parseColor("#06B6D4")
-                        canvas.drawText(stk.stickerGlyph ?: "★", stk.posX * overlayW, stk.posY * overlayH, paint)
+                        paint.alpha = (ev.opacity * 255).toInt().coerceIn(0, 255)
+                        canvas.drawText(stk.stickerGlyph ?: "★", sx, sy, paint)
+                        canvas.restore()
                     }
                 }
                 return bitmap
@@ -409,10 +539,66 @@ class MediaExporter(private val context: Context) {
         }
     }
 
+    private fun buildShapePath(kind: String, cx: Float, cy: Float, r: Float): Path {
+        val path = Path()
+        when (kind) {
+            "circle" -> path.addCircle(cx, cy, r, Path.Direction.CW)
+            "pill" -> path.addRoundRect(RectF(cx - r * 1.4f, cy - r * 0.48f, cx + r * 1.4f, cy + r * 0.48f), r, r, Path.Direction.CW)
+            "lower-third" -> path.addRoundRect(RectF(cx - r * 2.2f, cy - r * 0.42f, cx + r * 2.2f, cy + r * 0.42f), 12f, 12f, Path.Direction.CW)
+            "rounded" -> path.addRoundRect(RectF(cx - r, cy - r, cx + r, cy + r), r * 0.35f, r * 0.35f, Path.Direction.CW)
+            "triangle" -> {
+                path.moveTo(cx, cy - r)
+                path.lineTo(cx + r, cy + r * 0.85f)
+                path.lineTo(cx - r, cy + r * 0.85f)
+                path.close()
+            }
+            "diamond" -> {
+                path.moveTo(cx, cy - r)
+                path.lineTo(cx + r, cy)
+                path.lineTo(cx, cy + r)
+                path.lineTo(cx - r, cy)
+                path.close()
+            }
+            "star" -> {
+                val spikes = 5
+                val outerR = r
+                val innerR = r * 0.45f
+                for (i in 0 until spikes * 2) {
+                    val rad = Math.toRadians((i * 36.0) - 90.0)
+                    val rr = if (i % 2 == 0) outerR else innerR
+                    val px = cx + (kotlin.math.cos(rad) * rr).toFloat()
+                    val py = cy + (kotlin.math.sin(rad) * rr).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            "heart" -> {
+                path.moveTo(cx, cy + r * 0.85f)
+                path.cubicTo(cx - r * 1.35f, cy + r * 0.05f, cx - r * 1.05f, cy - r * 0.95f, cx, cy - r * 0.3f)
+                path.cubicTo(cx + r * 1.05f, cy - r * 0.95f, cx + r * 1.35f, cy + r * 0.05f, cx, cy + r * 0.85f)
+                path.close()
+            }
+            "arrow" -> {
+                path.moveTo(cx - r, cy - r * 0.38f)
+                path.lineTo(cx + r * 0.1f, cy - r * 0.38f)
+                path.lineTo(cx + r * 0.1f, cy - r * 0.82f)
+                path.lineTo(cx + r, cy)
+                path.lineTo(cx + r * 0.1f, cy + r * 0.82f)
+                path.lineTo(cx + r * 0.1f, cy + r * 0.38f)
+                path.lineTo(cx - r, cy + r * 0.38f)
+                path.close()
+            }
+            else -> path.addRect(RectF(cx - r, cy - r, cx + r, cy + r), Path.Direction.CW)
+        }
+        return path
+    }
+
     private fun androidx.compose.ui.graphics.Color.toArgbInt(): Int =
         Color.argb((alpha * 255).toInt(), (red * 255).toInt(), (green * 255).toInt(), (blue * 255).toInt())
 
     private fun publishToGallery(source: File, displayName: String): String? {
+        val resolver = context.contentResolver
+        var insertedUri: Uri? = null
         return try {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -422,10 +608,11 @@ class MediaExporter(private val context: Context) {
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }
-            val resolver = context.contentResolver
             val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(itemUri)?.use { out ->
-                FileInputStream(source).use { inp -> inp.copyTo(out) }
+            insertedUri = itemUri
+            val out = resolver.openOutputStream(itemUri) ?: throw IllegalStateException("Cannot open gallery stream")
+            out.use { stream ->
+                FileInputStream(source).use { inp -> inp.copyTo(stream) }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
@@ -434,6 +621,7 @@ class MediaExporter(private val context: Context) {
             }
             itemUri.toString()
         } catch (_: Exception) {
+            insertedUri?.let { runCatching { resolver.delete(it, null, null) } }
             null
         }
     }

@@ -1,12 +1,17 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.example.engine.TimelineEngine
+import com.example.model.CustomTemplateSummary
 import com.example.model.MediaAsset
 import com.example.model.MediaKind
 import com.example.model.ProjectSummary
@@ -16,15 +21,20 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class DanteRepository(private val context: Context) {
     private val db = DanteDatabase.getInstance(context)
     private val projectDao = db.projectDao()
     private val mediaDao = db.mediaAssetDao()
+    private val customTemplateDao = db.customTemplateDao()
     private val samplesDir = File(context.filesDir, "dante_samples").apply { mkdirs() }
     private val thumbsDir = File(context.filesDir, "dante_thumbs").apply { mkdirs() }
+    private val coversDir = File(context.filesDir, "dante_covers").apply { mkdirs() }
     private val cacheRoot = File(context.cacheDir, "dante_cache").apply { mkdirs() }
 
     val projectsFlow: Flow<List<ProjectSummary>> = projectDao.observeAll().map { list ->
@@ -32,6 +42,10 @@ class DanteRepository(private val context: Context) {
     }
 
     val mediaFlow: Flow<List<MediaAsset>> = mediaDao.observeAll().map { list ->
+        list.map { it.toModel() }
+    }
+
+    val customTemplatesFlow: Flow<List<CustomTemplateSummary>> = customTemplateDao.observeAll().map { list ->
         list.map { it.toModel() }
     }
 
@@ -104,7 +118,7 @@ class DanteRepository(private val context: Context) {
             fps = timeline.fps,
             durationMs = timeline.durationMs,
             aspectId = timeline.aspectId,
-            thumbnailUri = thumbnailUri ?: timeline.clips.firstOrNull { !it.thumbnailUri.isNullOrBlank() }?.thumbnailUri,
+            thumbnailUri = thumbnailUri ?: timeline.coverImageUri ?: timeline.clips.firstOrNull { !it.thumbnailUri.isNullOrBlank() }?.thumbnailUri,
             updatedAtMs = System.currentTimeMillis(),
             timelineJson = TimelineEngine.serialize(timeline),
         )
@@ -114,7 +128,9 @@ class DanteRepository(private val context: Context) {
 
     suspend fun saveProjectTimeline(project: ProjectSummary, timeline: TimelineDocument): ProjectSummary =
         withContext(Dispatchers.IO) {
-            val thumb = timeline.clips.firstOrNull { !it.thumbnailUri.isNullOrBlank() }?.thumbnailUri ?: project.thumbnailUri
+            val thumb = timeline.coverImageUri
+                ?: timeline.clips.firstOrNull { !it.thumbnailUri.isNullOrBlank() }?.thumbnailUri
+                ?: project.thumbnailUri
             val entity = ProjectEntity(
                 id = project.id,
                 name = project.name,
@@ -130,6 +146,97 @@ class DanteRepository(private val context: Context) {
             projectDao.upsert(entity)
             entity.toModel()
         }
+
+    suspend fun saveCustomTemplate(project: ProjectSummary): CustomTemplateSummary = withContext(Dispatchers.IO) {
+        val doc = TimelineEngine.deserialize(project.timelineJson)
+        val entity = CustomTemplateEntity(
+            id = TimelineEngine.newId("ctpl"),
+            name = project.name,
+            aspectId = doc.aspectId,
+            width = doc.width,
+            height = doc.height,
+            durationMs = doc.durationMs,
+            clipCount = doc.clips.size,
+            thumbnailUri = doc.coverImageUri ?: project.thumbnailUri,
+            timelineJson = project.timelineJson,
+            createdAtMs = System.currentTimeMillis(),
+        )
+        customTemplateDao.upsert(entity)
+        entity.toModel()
+    }
+
+    suspend fun deleteCustomTemplate(id: String) = withContext(Dispatchers.IO) {
+        customTemplateDao.deleteById(id)
+    }
+
+    suspend fun captureFrameAtMs(videoUri: String, timeMs: Long): String? = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            val parsed = Uri.parse(videoUri)
+            if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+                retriever.setDataSource(parsed.path)
+            } else {
+                retriever.setDataSource(context, parsed)
+            }
+            val frame = retriever.getFrameAtTime(timeMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L)
+                ?: return@withContext null
+            val outFile = File(coversDir, "${TimelineEngine.newId("cover")}.jpg")
+            FileOutputStream(outFile).use { out ->
+                frame.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            frame.recycle()
+            Uri.fromFile(outFile).toString()
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    suspend fun saveCoverToGallery(coverUri: String, projectName: String): String? = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        var insertedUri: Uri? = null
+        try {
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val safeName = projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24).ifBlank { "cover" }
+            val fileName = "DanteCut_Sampul_${safeName}_$timestamp.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/DanteCut")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val parsed = Uri.parse(coverUri)
+            val input = if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+                FileInputStream(File(parsed.path!!))
+            } else {
+                resolver.openInputStream(parsed)
+            } ?: return@withContext null
+
+            val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: run {
+                input.close()
+                return@withContext null
+            }
+            insertedUri = itemUri
+            val out = resolver.openOutputStream(itemUri) ?: run {
+                input.close()
+                throw IllegalStateException("Cannot open cover output stream")
+            }
+            input.use { inp -> out.use { stream -> inp.copyTo(stream) } }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            }
+            itemUri.toString()
+        } catch (_: Exception) {
+            insertedUri?.let { runCatching { resolver.delete(it, null, null) } }
+            null
+        }
+    }
 
     suspend fun renameProject(id: String, newName: String) = withContext(Dispatchers.IO) {
         val existing = projectDao.getById(id) ?: return@withContext
@@ -194,7 +301,7 @@ class DanteRepository(private val context: Context) {
             localFile = File(importedDir, "${TimelineEngine.newId("med")}.$ext")
 
             val inputStream = resolver.openInputStream(uri) ?: run {
-                localFile?.delete()
+                localFile.delete()
                 return@withContext null
             }
             inputStream.use { input ->
@@ -352,5 +459,17 @@ class DanteRepository(private val context: Context) {
         sizeBytes = sizeBytes,
         isSample = isSample,
         addedAtMs = addedAtMs,
+    )
+    private fun CustomTemplateEntity.toModel() = CustomTemplateSummary(
+        id = id,
+        name = name,
+        aspectId = aspectId,
+        width = width,
+        height = height,
+        durationMs = durationMs,
+        clipCount = clipCount,
+        thumbnailUri = thumbnailUri,
+        timelineJson = timelineJson,
+        createdAtMs = createdAtMs,
     )
 }

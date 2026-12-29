@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
                 val inEditor by viewModel.inEditor.collectAsStateWithLifecycle()
                 val homeTab by viewModel.homeTab.collectAsStateWithLifecycle()
                 val projects by viewModel.projects.collectAsStateWithLifecycle()
+                val customTemplates by viewModel.customTemplates.collectAsStateWithLifecycle()
                 val mediaAssets by viewModel.mediaAssets.collectAsStateWithLifecycle()
                 val settings by viewModel.settings.collectAsStateWithLifecycle()
                 val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
                                 viewModel = viewModel,
                                 activeTab = homeTab,
                                 projects = projects,
+                                customTemplates = customTemplates,
                                 mediaAssets = mediaAssets,
                                 cacheSizeBytes = cacheSizeBytes,
                                 settings = settings,
